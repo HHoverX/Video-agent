@@ -31,7 +31,7 @@ VideoAgent 是一个面向长视频的智能分析与问答系统。用户上传
 - **混合检索**：Dense Retrieval 与 Milvus BM25 分别召回，应用层执行 RRF，截取最终 Top-K Evidence。
 - **证据约束问答**：检索始终绑定服务端确定的 `userId + videoId`；模型只返回请求内 Evidence ID，最终时间戳由后端映射真实字幕证据。
 - **紧凑视频工作区**：桌面端播放器与 AI Q&A 在左栏纵向排列并保持 `24px` 间距，右侧内容面板独立展示；小屏继续使用现有单列响应式布局。
-- **可降级多轮会话记忆**：Redis List 保存最近完整问答，Redis String 保存更早历史滚动摘要；压缩由 JVM 有界线程池异步执行，Redis 故障时退化为无历史的单轮问答。
+- **可降级多轮会话记忆**：Redis List 保存最近问答轮次，Redis 故障时退化为无历史的单轮问答。
 
 ## 系统架构
 
@@ -53,7 +53,7 @@ flowchart LR
     FFmpeg --> ASR["ASR Provider"]
     ASR --> Summary["LLM Summary"]
     Summary --> Milvus[(Milvus Dense + BM25)]
-    Milvus --> QA["RRF / Top-K Evidence QA"]
+    Milvus --> QA["统一视频问答"]
 ```
 
 MySQL 是任务、字幕、总结、视频归属、上传状态和 RAG 生命周期的事实源。Redis、Milvus 和 MinIO 中可重建或临时的数据不替代数据库状态机。
@@ -324,13 +324,36 @@ POST /api/videos/{videoId}/rag/index
 POST /api/videos/{videoId}/qa
 ```
 
-视频问答采用统一主链（规则快路由 + LLM Planner + Evidence ID 反查时间戳），会话记忆按 `userId + videoId` 隔离，使用 Redis 滑动窗口 List key：
+视频问答由 `POST /api/videos/{videoId}/qa` 统一承接，返回 `answer`、`strategy`、`toolsUsed` 和 `citations`。路由策略为 `RULE_TIME`、`RULE_SUMMARY`、`LLM_PLANNER` 或 `FALLBACK_SEARCH`。
+
+```mermaid
+flowchart TD
+    Request["POST /api/videos/{videoId}/qa"] --> Ownership["鉴权与视频归属校验"]
+    Ownership --> History["读取 Redis 滑动窗口"]
+    History --> Router{"规则快路由"}
+    Router -->|"时间定位"| Time["读取 MySQL 字幕区间"]
+    Router -->|"全局概览"| Summary["读取 MySQL 总结"]
+    Router -->|"语义问题或多轮指代"| Planner["LLM Planner 与工具计划校验"]
+    Planner -->|"时间定位工具"| Time
+    Planner -->|"总结工具"| Summary
+    Planner -->|"搜索工具或可降级失败"| Search["Milvus Dense + BM25 + RRF，按 userId + videoId 过滤"]
+    Time --> Evidence["证据去重与截断"]
+    Summary --> Evidence
+    Search --> Evidence
+    Evidence -->|"有证据"| Answer["合成回答并按 Evidence ID 反查真实来源与时间戳"]
+    Evidence -->|"无证据"| Refuse["根据当前视频内容无法确定。"]
+    Answer -->|"无有效引用"| Refuse
+    Answer -->|"有效引用"| Memory["尽力写入 Redis 并返回"]
+    Refuse --> Memory
+```
+
+会话记忆按 `userId + videoId` 隔离，使用 Redis 滑动窗口 List key。
 
 ```text
 videoagent:qa:memory:v3:{userId}:{videoId}
 ```
 
-每次问答成功后通过 Redis 事务原子执行 `RPUSH + LTRIM -maxTurns -1 + EXPIRE ttl`（默认保留最近 5 轮、TTL 24 小时），读取时按字符预算从最新轮回溯截断；Redis 故障时静默降级为空历史，不阻塞问答主流程。会话历史只用于多轮指代消解，当前 Evidence 仍是视频事实与 Citation 的唯一来源。
+每次问答成功后通过 Redis 事务原子执行 `RPUSH + LTRIM -maxTurns -1 + EXPIRE ttl`（默认保留最近 5 轮、TTL 24 小时），读取时按字符预算（默认 4000 字符）从最新轮回溯截断；Redis 故障时静默降级为空历史，不阻塞问答主流程。会话历史只用于多轮指代消解，当前 Evidence 仍是视频事实与 Citation 的唯一来源。
 
 ## 数据库与迁移
 
@@ -372,7 +395,28 @@ docker compose config --quiet
 git diff --check
 ```
 
-需要真实基础设施的用例默认通过环境变量门控，不会在普通 `mvn test` 中伪装成 Mock 验收。常用真实验收命令：
+### QA 离线评测
+
+准备已完成分析且 RAG 索引为 `READY` 的视频，确认本地 MySQL、Milvus 与索引使用的 Embedding 配置可用。复制 [数据集模板](backend/src/test/resources/eval/eval-dataset-template.json)，按同一个视频填写 JSON 题目列表。多个视频分别准备数据集并运行。真实模型对比使用 `LLM_PROVIDER=openai` 和 `AGENT_PLANNER_PROVIDER=llm`。
+
+从仓库根目录替换下方数据集路径、视频 ID 和归属用户 ID 后运行。
+
+```powershell
+Set-Location backend
+$env:VIDEOAGENT_EVAL_RUN = 'true'
+$env:VIDEOAGENT_EVAL_DATASET = 'D:/qa-eval/video-7.json'
+$env:VIDEOAGENT_EVAL_VIDEO_ID = '7'
+$env:VIDEOAGENT_EVAL_USER_ID = '1'
+mvn '-Dtest=QaOfflineEvaluationRunnerTest' test
+```
+
+报告写入 `backend/target/eval-reports/eval-report-<timestamp>.md`。默认比较 `HYBRID_RRF_RULE_ROUTER`、`DENSE_ONLY_RULE_ROUTER`、`BM25_ONLY_RULE_ROUTER`、`HYBRID_RRF_ALWAYS_PLANNER`，可通过 `VIDEOAGENT_EVAL_SCENARIOS` 指定逗号分隔的场景列表。每题以空会话独立运行，单题执行异常会记入执行错误数与 Bad Case 明细，不中断整场评测。时间段命中默认容差为 5000 ms，可用 `VIDEOAGENT_EVAL_TOLERANCE_MS` 调整。Token 用量由本地估算器根据 QA 逻辑调用的内容估算，范围为 Planner 和答案合成的主要载荷。
+
+`VIDEOAGENT_EVAL_RUN=true` 需通过 Shell 环境变量导出以启用真实评测；其余参数以及 `VIDEOAGENT_EVAL_JUDGE_ENABLED=true` 均通过 Spring Environment 读取（支持 Shell 环境变量、`.env` 或 `-D` 系统属性）。默认仅运行确定性指标，开启 `VIDEOAGENT_EVAL_JUDGE_ENABLED=true` 后会增加忠实度与相关性评分，可使用 `EVAL_JUDGE_MODEL`、`EVAL_JUDGE_BASE_URL`、`EVAL_JUDGE_API_KEY` 覆盖对应 `LLM_*` 配置。Judge 会发送题目、参考要点、取证和实际回答给配置的模型，单题 Judge 失败会写入报告。普通 `mvn test` 使用本地 Mock 数据覆盖检索消融、指标、Judge 和报告。
+
+### 真实基础设施验收
+
+真实基础设施用例由环境变量门控。常用命令如下。
 
 ```powershell
 Set-Location backend
@@ -394,9 +438,6 @@ mvn '-Dtest=Milestone8RagInfrastructureIntegrationTest' test
 
 $env:VIDEOAGENT_M8_AGENT_INFRA_TEST = 'true'
 mvn '-Dtest=Milestone8AgentInfrastructureIntegrationTest' test
-
-$env:VIDEOAGENT_MEMORY_INFRA_TEST = 'true'
-mvn '-Dtest=ConversationMemoryInfrastructureIntegrationTest' test
 
 $env:VIDEOAGENT_M7_INFRA_TEST = 'true'
 mvn '-Dtest=Milestone7ReliabilityInfrastructureIntegrationTest,M7TransactionalAtomicityIntegrationTest' test
@@ -428,8 +469,8 @@ backend/
     asr/         ASR Provider
     summary/     结构化总结 Provider
     transcript/  时间戳字幕
-    rag/         分块、Embedding、Milvus、BM25、RRF 和 QA
-    agent/       受约束 Planner、白名单工具、Evidence 与会话记忆
+    rag/         分块、Embedding、Milvus、BM25、RRF 与索引生命周期
+    agent/       统一 QA、规则路由、受约束 Planner、白名单工具与滑动窗口记忆
   src/main/resources/
     application.yml
     db/migration/          Flyway V1-V17

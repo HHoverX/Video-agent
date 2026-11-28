@@ -20,6 +20,8 @@ import com.videoagent.agent.qa.AgenticQaResult;
 import com.videoagent.agent.tool.AgenticToolExecutor;
 import com.videoagent.common.exception.ErrorCode;
 import com.videoagent.common.exception.VideoAgentException;
+import com.videoagent.rag.chunk.HeuristicTokenEstimator;
+import com.videoagent.rag.chunk.TokenEstimator;
 import com.videoagent.rag.entity.VideoRagIndexEntity;
 import com.videoagent.rag.service.RagIndexService;
 import com.videoagent.summary.service.VideoSummaryService;
@@ -50,6 +52,10 @@ import java.util.concurrent.TimeUnit;
  */
 @Service
 public class AgenticVideoQaService {
+
+    public static final String REFUSAL_ANSWER = "根据当前视频内容无法确定。";
+
+    private static final TokenEstimator TOKEN_ESTIMATOR = new HeuristicTokenEstimator();
 
     private static final Logger log = LoggerFactory.getLogger(AgenticVideoQaService.class);
 
@@ -92,6 +98,23 @@ public class AgenticVideoQaService {
     }
 
     public AgenticQaResponse answerAgentic(long videoId, long userId, String question) {
+        return answer(videoId, userId, question, null, null);
+    }
+
+    /** Runs one independent evaluation question without reading or writing conversation history. */
+    public QaEvalResult answerForEvaluation(long videoId, long userId, String question, QaEvalOptions options) {
+        Objects.requireNonNull(options);
+        long startedAtNanos = System.nanoTime();
+        EvalTrace trace = new EvalTrace();
+        AgenticQaResponse response = answer(videoId, userId, question, options, trace);
+        return new QaEvalResult(response, trace.evidence, trace.llmCalls,
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos),
+            trace.inputTokens, trace.outputTokens);
+    }
+
+    private AgenticQaResponse answer(
+        long videoId, long userId, String question, QaEvalOptions options, EvalTrace trace
+    ) {
         long startedAtNanos = System.nanoTime();
         QaTelemetryContext telemetryContext = QaTelemetryContext.newRequest(videoId);
         boolean fallback = false;
@@ -101,7 +124,8 @@ public class AgenticVideoQaService {
         String errorCategory = ErrorCode.INTERNAL_ERROR.name();
         try {
             ownershipService.requireOwned(videoId, userId);
-            ConversationHistory history = loadHistory(userId, videoId, telemetryContext);
+            ConversationHistory history = options == null
+                ? loadHistory(userId, videoId, telemetryContext) : ConversationHistory.empty();
 
             List<VideoTranscriptSegmentEntity> segments = segmentRepository.findLatestSuccessfulByVideoId(videoId);
             AgenticQaContext context = buildContext(videoId, userId, segments);
@@ -114,14 +138,23 @@ public class AgenticVideoQaService {
                 .filter(Objects::nonNull)
                 .max(Long::compareTo)
                 .orElse(null);
-            List<RetrievalAction> actions = ruleRouter.route(context, question, history, latestEndMs);
+            List<RetrievalAction> actions = options != null && options.disableRuleRouter()
+                ? List.of() : ruleRouter.route(context, question, history, latestEndMs);
             RetrievalStrategy strategy;
             if (!actions.isEmpty()) {
                 strategy = actions.getFirst().tool() == RetrievalTool.GET_TRANSCRIPT_BY_TIME
                     ? RetrievalStrategy.RULE_TIME : RetrievalStrategy.RULE_SUMMARY;
             } else {
                 try {
+                    if (trace != null) {
+                        trace.llmCalls++;
+                        trace.inputTokens += TOKEN_ESTIMATOR.estimateTokens(question)
+                            + TOKEN_ESTIMATOR.estimateTokens(context.toString());
+                    }
                     RetrievalPlan plan = planner.plan(context, question, history, telemetryContext);
+                    if (trace != null && plan != null) {
+                        trace.outputTokens += TOKEN_ESTIMATOR.estimateTokens(plan.toString());
+                    }
                     planValidator.validate(plan, context);
                     actions = plan.actions().stream().distinct().toList();
                     strategy = RetrievalStrategy.LLM_PLANNER;
@@ -143,9 +176,14 @@ public class AgenticVideoQaService {
             List<String> toolsUsed = actions.stream().map(action -> action.tool().name()).toList();
             toolActionCount = toolsUsed.size();
 
-            List<EvidenceItem> rawEvidence = toolExecutor.execute(context, actions, telemetryContext);
+            List<EvidenceItem> rawEvidence = options == null
+                ? toolExecutor.execute(context, actions, telemetryContext)
+                : toolExecutor.execute(context, actions, telemetryContext, options.retrievalMode());
             List<EvidenceItem> evidence = evidenceNormalizer.dedupeAndLimit(rawEvidence);
             evidenceCount = evidence.size();
+            if (trace != null) {
+                trace.evidence = evidence;
+            }
 
             if (evidence.isEmpty()) {
                 log.info("[requestId={}][userId={}][videoId={}][strategy={}][toolCount={}] no evidence; answering cannot-determine",
@@ -153,16 +191,28 @@ public class AgenticVideoQaService {
                 outcome = "success";
                 errorCategory = "none";
                 AgenticQaResponse response = new AgenticQaResponse(
-                    "根据当前视频内容无法确定。",
+                    REFUSAL_ANSWER,
                     strategy.name(),
                     toolsUsed,
                     List.of()
                 );
-                return rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext);
+                return options == null
+                    ? rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext) : response;
             }
 
+            if (trace != null) {
+                trace.llmCalls++;
+                trace.inputTokens += TOKEN_ESTIMATOR.estimateTokens(question);
+                for (EvidenceItem item : evidence) {
+                    trace.inputTokens += TOKEN_ESTIMATOR.estimateTokens(item.evidenceId())
+                        + TOKEN_ESTIMATOR.estimateTokens(item.text());
+                }
+            }
             AgenticQaResult result = answerProvider.synthesize(
                 question, history, evidence, telemetryContext, toolActionCount);
+            if (trace != null) {
+                trace.outputTokens += TOKEN_ESTIMATOR.estimateTokens(result.toString());
+            }
             Map<String, EvidenceItem> byId = new LinkedHashMap<>();
             for (EvidenceItem item : evidence) {
                 byId.put(item.evidenceId(), item);
@@ -172,12 +222,13 @@ public class AgenticVideoQaService {
                 outcome = "success";
                 errorCategory = "none";
                 AgenticQaResponse response = new AgenticQaResponse(
-                    "根据当前视频内容无法确定。",
+                    REFUSAL_ANSWER,
                     strategy.name(),
                     toolsUsed,
                     List.of()
                 );
-                return rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext);
+                return options == null
+                    ? rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext) : response;
             }
 
             log.info("[requestId={}][userId={}][videoId={}][strategy={}][toolCount={}][toolsUsed={}] agentic qa answered",
@@ -190,7 +241,8 @@ public class AgenticVideoQaService {
                 toolsUsed,
                 citations
             );
-            return rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext);
+            return options == null
+                ? rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext) : response;
         } catch (VideoAgentException exception) {
             errorCategory = exception.errorCode().name();
             throw exception;
@@ -201,6 +253,13 @@ public class AgenticVideoQaService {
                 QaTelemetryRoute.AGENTIC.value(), durationMs, outcome, errorCategory, fallback,
                 toolActionCount, evidenceCount);
         }
+    }
+
+    private static final class EvalTrace {
+        private List<EvidenceItem> evidence = List.of();
+        private int llmCalls;
+        private long inputTokens;
+        private long outputTokens;
     }
 
     private AgenticQaContext buildContext(

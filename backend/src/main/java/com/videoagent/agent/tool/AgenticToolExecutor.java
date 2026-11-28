@@ -10,6 +10,7 @@ import com.videoagent.common.exception.ErrorCode;
 import com.videoagent.common.exception.VideoAgentException;
 import com.videoagent.rag.retrieval.RetrievedChunk;
 import com.videoagent.rag.retrieval.TranscriptRetriever;
+import com.videoagent.rag.retrieval.TranscriptRetriever.RetrievalMode;
 import com.videoagent.rag.service.RagIndexService;
 import com.videoagent.telemetry.QaTelemetryContext;
 import com.videoagent.telemetry.QaTelemetryRoute;
@@ -74,6 +75,15 @@ public class AgenticToolExecutor {
         List<RetrievalAction> actions,
         QaTelemetryContext telemetryContext
     ) {
+        return execute(context, actions, telemetryContext, RetrievalMode.HYBRID_RRF);
+    }
+
+    public List<EvidenceItem> execute(
+        AgenticQaContext context,
+        List<RetrievalAction> actions,
+        QaTelemetryContext telemetryContext,
+        RetrievalMode retrievalMode
+    ) {
         AtomicInteger idCounter = new AtomicInteger(1);
         List<EvidenceItem> evidence = new ArrayList<>();
         List<RetrievalAction> uniqueActions = actions == null
@@ -83,7 +93,7 @@ public class AgenticToolExecutor {
             if (action == null || action.tool() == null) {
                 continue;
             }
-            evidence.addAll(executeAction(context, action, idCounter, telemetryContext));
+            evidence.addAll(executeAction(context, action, idCounter, telemetryContext, retrievalMode));
         }
         return evidence;
     }
@@ -92,7 +102,8 @@ public class AgenticToolExecutor {
         AgenticQaContext context,
         RetrievalAction action,
         AtomicInteger idCounter,
-        QaTelemetryContext telemetryContext
+        QaTelemetryContext telemetryContext,
+        RetrievalMode retrievalMode
     ) {
         long startedAtNanos = System.nanoTime();
         String outcome = "failure";
@@ -103,7 +114,7 @@ public class AgenticToolExecutor {
                 case GET_VIDEO_SUMMARY -> summaryEvidence(context, idCounter);
                 case GET_TRANSCRIPT_BY_TIME -> timeEvidence(context, action, idCounter);
                 case SEARCH_TRANSCRIPT -> searchEvidence(
-                    context, action.query(), idCounter, telemetryContext);
+                    context, action.query(), idCounter, telemetryContext, retrievalMode);
             };
             outcome = "success";
             errorCategory = "none";
@@ -211,19 +222,21 @@ public class AgenticToolExecutor {
         AgenticQaContext context,
         String query,
         AtomicInteger idCounter,
-        QaTelemetryContext telemetryContext
+        QaTelemetryContext telemetryContext,
+        RetrievalMode retrievalMode
     ) {
         ragIndexService.requireReady(context.videoId(), context.currentUserId());
 
-        List<RetrievedChunk> chunks = telemetryContext == null
-            ? transcriptRetriever.retrieve(context.currentUserId(), context.videoId(), query)
-            : transcriptRetriever.retrieve(
-                context.currentUserId(),
-                context.videoId(),
-                query,
-                telemetryContext,
-                QaTelemetryRoute.AGENTIC
-            );
+        List<RetrievedChunk> chunks;
+        if (retrievalMode != RetrievalMode.HYBRID_RRF) {
+            chunks = transcriptRetriever.retrieve(context.currentUserId(), context.videoId(), query,
+                telemetryContext, QaTelemetryRoute.AGENTIC, retrievalMode);
+        } else {
+            chunks = telemetryContext == null
+                ? transcriptRetriever.retrieve(context.currentUserId(), context.videoId(), query)
+                : transcriptRetriever.retrieve(
+                    context.currentUserId(), context.videoId(), query, telemetryContext, QaTelemetryRoute.AGENTIC);
+        }
         List<EvidenceItem> items = new ArrayList<>();
         for (RetrievedChunk chunk : chunks) {
             items.add(new EvidenceItem(

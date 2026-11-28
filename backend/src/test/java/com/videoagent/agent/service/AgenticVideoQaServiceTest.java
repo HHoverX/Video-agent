@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Logger;
@@ -41,6 +42,7 @@ import com.videoagent.common.exception.VideoAgentException;
 import com.videoagent.rag.entity.RagIndexStatus;
 import com.videoagent.rag.entity.VideoRagIndexEntity;
 import com.videoagent.rag.service.RagIndexService;
+import com.videoagent.rag.retrieval.TranscriptRetriever.RetrievalMode;
 import com.videoagent.telemetry.QaTelemetryContext;
 import com.videoagent.summary.dto.VideoSummaryResponse;
 import com.videoagent.summary.service.VideoSummaryService;
@@ -87,6 +89,59 @@ class AgenticVideoQaServiceTest {
             new RuleBasedRetrievalRouter(properties),
             conversationMemory
         );
+    }
+
+    @Test
+    void evaluatesRuleAndPlannerOnTheSameEvidenceWithoutChangingConversationHistory() {
+        String question = "00:01 处讲了什么？";
+        when(segmentRepository.findLatestSuccessfulByVideoId(7L)).thenReturn(shortSegments());
+        when(planner.plan(any(), eq(question), eq(ConversationHistory.empty()), any()))
+            .thenReturn(new RetrievalPlan("LLM_PLANNER", "LLM_PLANNER",
+                List.of(RetrievalAction.byTime(1000L, 15000L))));
+        var evidence = new EvidenceItem("E1", EvidenceSourceType.TRANSCRIPT_TIME,
+            "字幕原文", 0L, 2000L, 0, null, List.of(), null);
+        when(toolExecutor.execute(any(), anyList(), any(), eq(RetrievalMode.DENSE_ONLY)))
+            .thenReturn(List.of(evidence));
+        when(evidenceNormalizer.dedupeAndLimit(List.of(evidence))).thenReturn(List.of(evidence));
+        when(answerProvider.synthesize(eq(question), eq(ConversationHistory.empty()), eq(List.of(evidence)), any(), eq(1)))
+            .thenReturn(new AgenticQaResult("答案", List.of("forged", "E1")));
+
+        var rules = service.answerForEvaluation(7L, 1L, question, new QaEvalOptions(RetrievalMode.DENSE_ONLY, false));
+        var plannerOnly = service.answerForEvaluation(7L, 1L, question, new QaEvalOptions(RetrievalMode.DENSE_ONLY, true));
+
+        assertThat(rules.response().strategy()).isEqualTo("RULE_TIME");
+        assertThat(rules.llmCalls()).isEqualTo(1);
+        assertThat(plannerOnly.response().strategy()).isEqualTo("LLM_PLANNER");
+        assertThat(plannerOnly.llmCalls()).isEqualTo(2);
+        assertThat(plannerOnly.durationMs()).isNotNegative();
+        assertThat(plannerOnly.estimatedInputTokens()).isGreaterThan(rules.estimatedInputTokens());
+        assertThat(plannerOnly.estimatedOutputTokens()).isGreaterThan(rules.estimatedOutputTokens());
+        assertThat(plannerOnly.retrievedEvidence()).containsExactly(evidence);
+        assertThat(plannerOnly.response().citations())
+            .containsExactly(new AgenticCitation("TRANSCRIPT_TIME", 0L, 2000L, "字幕原文"));
+        verify(planner).plan(any(), eq(question), eq(ConversationHistory.empty()), any());
+        verify(ownershipService, times(2)).requireOwned(7L, 1L);
+        verifyNoInteractions(conversationMemory);
+    }
+
+    @Test
+    void evaluationCountsFailedPlannerAndSkipsSynthesisWhenFallbackFindsNoEvidence() {
+        String question = "细节问题";
+        when(segmentRepository.findLatestSuccessfulByVideoId(7L)).thenReturn(shortSegments());
+        when(planner.plan(any(), eq(question), any(), any()))
+            .thenThrow(new VideoAgentException(ErrorCode.AGENT_PLANNER_FAILED));
+        when(evidenceNormalizer.dedupeAndLimit(List.of())).thenReturn(List.of());
+
+        var result = service.answerForEvaluation(7L, 1L, question, new QaEvalOptions(RetrievalMode.BM25_ONLY, true));
+
+        assertThat(result.response().strategy()).isEqualTo("FALLBACK_SEARCH");
+        assertThat(result.response().answer()).isEqualTo(AgenticVideoQaService.REFUSAL_ANSWER);
+        assertThat(result.retrievedEvidence()).isEmpty();
+        assertThat(result.llmCalls()).isEqualTo(1);
+        assertThat(result.estimatedInputTokens()).isPositive();
+        assertThat(result.estimatedOutputTokens()).isZero();
+        verify(toolExecutor).execute(any(), eq(List.of(RetrievalAction.search(question))), any(), eq(RetrievalMode.BM25_ONLY));
+        verifyNoInteractions(answerProvider, conversationMemory);
     }
 
     private List<VideoTranscriptSegmentEntity> shortSegments() {

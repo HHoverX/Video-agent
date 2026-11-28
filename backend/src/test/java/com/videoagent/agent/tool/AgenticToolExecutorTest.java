@@ -22,6 +22,7 @@ import com.videoagent.common.exception.ErrorCode;
 import com.videoagent.common.exception.VideoAgentException;
 import com.videoagent.rag.retrieval.RetrievedChunk;
 import com.videoagent.rag.retrieval.TranscriptRetriever;
+import com.videoagent.rag.retrieval.TranscriptRetriever.RetrievalMode;
 import com.videoagent.rag.service.RagIndexService;
 import com.videoagent.telemetry.QaTelemetryContext;
 import com.videoagent.telemetry.QaTelemetryRoute;
@@ -221,6 +222,20 @@ class AgenticToolExecutorTest {
         verify(transcriptRetriever).retrieve(
             1L, 7L, "Redis 作用", telemetryContext, QaTelemetryRoute.AGENTIC
         );
+    }
+
+    @Test
+    void shouldForwardEvaluationModeWithServerScopedIds() {
+        var telemetry = QaTelemetryContext.newRequest(7L);
+        var mode = RetrievalMode.BM25_ONLY;
+        when(transcriptRetriever.retrieve(1L, 7L, "exact term", telemetry, QaTelemetryRoute.AGENTIC, mode))
+            .thenReturn(List.of(new RetrievedChunk(2, "exact term", 1000L, 1500L, List.of(1), 8.0f)));
+
+        var evidence = executor.execute(ragContext(), List.of(RetrievalAction.search("exact term")), telemetry, mode);
+
+        assertThat(evidence).containsExactly(new EvidenceItem("E1", EvidenceSourceType.TRANSCRIPT_SEARCH,
+            "exact term", 1000L, 1500L, null, 2, List.of(1), 8.0f));
+        verify(ragIndexService).requireReady(7L, 1L);
     }
 
     @Test

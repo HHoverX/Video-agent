@@ -3,9 +3,12 @@ package com.videoagent.rag.retrieval;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.videoagent.rag.config.RagProperties;
+import com.videoagent.rag.retrieval.TranscriptRetriever.RetrievalMode;
 import com.videoagent.rag.embedding.EmbeddingProvider;
 import com.videoagent.rag.vector.MilvusTranscriptStore;
 import com.videoagent.rag.vector.VectorPoint;
@@ -98,6 +101,32 @@ class TranscriptRetrieverTest {
         assertThat(result).extracting(RetrievedChunk::text).containsExactly("A", "C");
         assertThat(result).allSatisfy(chunk ->
             assertThat(chunk.score()).isEqualTo((float) (1.0 / 61 + 1.0 / 63)));
+    }
+
+    @Test
+    void denseOnlyKeepsDenseScoresAndOmitsLexicalSearch() {
+        float[] vector = new float[384];
+        var context = QaTelemetryContext.newRequest(7L);
+        when(embeddingProvider.embedQuery("question", context, QaTelemetryRoute.AGENTIC)).thenReturn(vector);
+        when(transcriptStore.searchDense(1L, 7L, vector, 5)).thenReturn(List.of(point(2, "dense", 0.9f)));
+
+        var result = retriever.retrieve(1L, 7L, "question", context, QaTelemetryRoute.AGENTIC, RetrievalMode.DENSE_ONLY);
+
+        assertThat(result).containsExactly(new RetrievedChunk(2, "dense", 2000L, 2900L, List.of(2), 0.9f));
+        verify(transcriptStore).searchDense(1L, 7L, vector, 5);
+        verifyNoMoreInteractions(transcriptStore);
+    }
+
+    @Test
+    void bm25OnlyOmitsDenseSearchAndEmbedding() {
+        when(transcriptStore.searchLexical(1L, 7L, "question", 15)).thenReturn(List.of(lexical(3, "bm25", 9.0)));
+
+        var result = retriever.retrieve(1L, 7L, "question", null, QaTelemetryRoute.AGENTIC, RetrievalMode.BM25_ONLY);
+
+        assertThat(result).containsExactly(new RetrievedChunk(3, "bm25", 3000L, 3900L, List.of(3), 9.0f));
+        verify(transcriptStore).searchLexical(1L, 7L, "question", 15);
+        verifyNoMoreInteractions(transcriptStore);
+        verifyNoInteractions(embeddingProvider);
     }
 
     private VectorPoint point(int index, String text, float score) {

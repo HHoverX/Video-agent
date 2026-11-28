@@ -1,0 +1,63 @@
+[
+  {
+    "id": "Q01",
+    "category": "DETAIL_SEARCH",
+    "question": "作者在讲 Milvus 索引时用了什么分词器？",
+    "expectedTools": [
+      "SEARCH_TRANSCRIPT"
+    ],
+    "expectedTimeRanges": [
+      {
+        "startMs": 180000,
+        "endMs": 240000
+      }
+    ],
+    "referencePoints": [
+      "使用 jieba 分词器",
+      "配合 lowercase 和 cnalphanumonly 过滤器"
+    ],
+    "shouldRefuse": false
+  },
+  {
+    "id": "Q02",
+    "category": "SUMMARY",
+    "question": "这个视频主要讲了什么？",
+    "expectedTools": [
+      "GET_VIDEO_SUMMARY"
+    ],
+    "expectedTimeRanges": [],
+    "referencePoints": [
+      "介绍密集检索和词法检索"
+    ],
+    "shouldRefuse": false
+  },
+  {
+    "id": "Q03",
+    "category": "TIME_LOOKUP",
+    "question": "01:00 处讲了什么？",
+    "expectedTools": [
+      "GET_TRANSCRIPT_BY_TIME"
+    ],
+    "expectedTimeRanges": [
+      {
+        "startMs": 55000,
+        "endMs": 65000
+      }
+    ],
+    "referencePoints": [
+      "解释向量检索"
+    ],
+    "shouldRefuse": false
+  },
+  {
+    "id": "Q04",
+    "category": "UNANSWERABLE",
+    "question": "作者提到哪一年登陆火星？",
+    "expectedTools": [
+      "SEARCH_TRANSCRIPT"
+    ],
+    "expectedTimeRanges": [],
+    "referencePoints": [],
+    "shouldRefuse": true
+  }
+]

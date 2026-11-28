@@ -1,0 +1,62 @@
+[
+  {
+    "id": "Q01",
+    "category": "DETAIL_SEARCH",
+    "question": "替换为真实视频的检索细节题",
+    "expectedTools": [
+      "SEARCH_TRANSCRIPT"
+    ],
+    "expectedTimeRanges": [
+      {
+        "startMs": 180000,
+        "endMs": 240000
+      }
+    ],
+    "referencePoints": [
+      "填写参考答案要点"
+    ],
+    "shouldRefuse": false
+  },
+  {
+    "id": "Q02",
+    "category": "SUMMARY",
+    "question": "替换为真实视频的总结题",
+    "expectedTools": [
+      "GET_VIDEO_SUMMARY"
+    ],
+    "expectedTimeRanges": [],
+    "referencePoints": [
+      "填写参考答案要点"
+    ],
+    "shouldRefuse": false
+  },
+  {
+    "id": "Q03",
+    "category": "TIME_LOOKUP",
+    "question": "替换为真实视频的时间定位题",
+    "expectedTools": [
+      "GET_TRANSCRIPT_BY_TIME"
+    ],
+    "expectedTimeRanges": [
+      {
+        "startMs": 55000,
+        "endMs": 65000
+      }
+    ],
+    "referencePoints": [
+      "填写参考答案要点"
+    ],
+    "shouldRefuse": false
+  },
+  {
+    "id": "Q04",
+    "category": "UNANSWERABLE",
+    "question": "替换为真实视频的不可回答题",
+    "expectedTools": [
+      "SEARCH_TRANSCRIPT"
+    ],
+    "expectedTimeRanges": [],
+    "referencePoints": [],
+    "shouldRefuse": true
+  }
+]
