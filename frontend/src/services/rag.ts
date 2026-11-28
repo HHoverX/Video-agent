@@ -11,12 +11,6 @@ export interface RagIndexStatusResponse {
 }
 
 export interface QaCitation {
-  startMs: number
-  endMs: number
-  text: string
-}
-
-export interface AgenticCitation {
   sourceType: string
   startMs: number | null
   endMs: number | null
@@ -25,14 +19,9 @@ export interface AgenticCitation {
 
 export interface QaResponse {
   answer: string
-  citations: QaCitation[]
-}
-
-export interface AgenticQaResponse {
-  answer: string
-  strategy: string
+  strategy: 'RULE_TIME' | 'RULE_SUMMARY' | 'LLM_PLANNER' | 'FALLBACK_SEARCH'
   toolsUsed: string[]
-  citations: AgenticCitation[]
+  citations: QaCitation[]
 }
 
 export async function getRagStatus(videoId: number): Promise<RagIndexStatusResponse> {
@@ -47,10 +36,5 @@ export async function buildRagIndex(videoId: number): Promise<RagIndexStatusResp
 
 export async function askVideoQa(videoId: number, question: string): Promise<QaResponse> {
   const { data } = await api.post<QaResponse>(`/videos/${videoId}/qa`, { question })
-  return data
-}
-
-export async function askAgenticQa(videoId: number, question: string): Promise<AgenticQaResponse> {
-  const { data } = await api.post<AgenticQaResponse>(`/videos/${videoId}/qa/agentic`, { question })
   return data
 }

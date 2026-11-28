@@ -143,7 +143,7 @@ class Milestone8AgentInfrastructureIntegrationTest {
 
         AgenticQaResponse response = askAgentic(videoId, userA, "这个视频主要讲了什么？");
 
-        assertThat(response.strategy()).isEqualTo("SUMMARY");
+        assertThat(response.strategy()).isEqualTo("RULE_SUMMARY");
         assertThat(response.toolsUsed()).containsExactly("GET_VIDEO_SUMMARY");
         assertThat(response.answer()).contains("Redis");
         // Summary evidence has no fabricated timestamp: the citation carries
@@ -166,7 +166,7 @@ class Milestone8AgentInfrastructureIntegrationTest {
 
         AgenticQaResponse response = askAgentic(videoId, userA, "3分20秒在讲什么？");
 
-        assertThat(response.strategy()).isEqualTo("TIME_LOOKUP");
+        assertThat(response.strategy()).isEqualTo("RULE_TIME");
         assertThat(response.toolsUsed()).containsExactly("GET_TRANSCRIPT_BY_TIME");
         // 3:20 = 200000ms; window 15000 => [185000, 215000] covers segment 200s.
         assertThat(response.citations()).isNotEmpty();
@@ -184,7 +184,7 @@ class Milestone8AgentInfrastructureIntegrationTest {
 
         AgenticQaResponse response = askAgentic(videoId, userA, "为什么使用 Redis 保存进度？");
 
-        assertThat(response.strategy()).isEqualTo("SEMANTIC_SEARCH");
+        assertThat(response.strategy()).isEqualTo("LLM_PLANNER");
         assertThat(response.toolsUsed()).containsExactly("SEARCH_TRANSCRIPT");
         assertThat(response.citations()).isNotEmpty();
     }
@@ -197,7 +197,7 @@ class Milestone8AgentInfrastructureIntegrationTest {
 
         AgenticQaResponse response = askAgentic(videoId, userA, "比较视频中 Redis 和 RocketMQ 的作用。");
 
-        assertThat(response.strategy()).isEqualTo("MULTI_SEARCH");
+        assertThat(response.strategy()).isEqualTo("LLM_PLANNER");
         assertThat(response.toolsUsed()).hasSize(2);
         assertThat(response.toolsUsed()).allMatch("SEARCH_TRANSCRIPT"::equals);
         // Both search actions must produce evidence (deduplicated); at least one
@@ -211,7 +211,7 @@ class Milestone8AgentInfrastructureIntegrationTest {
         insertTranscript(videoId, userA.userId(), longSegments(300, "Redis"));
 
         ResponseEntity<String> response = restTemplate.exchange(
-            baseUrl("/api/videos/" + videoId + "/qa/agentic"),
+            baseUrl("/api/videos/" + videoId + "/qa"),
             HttpMethod.POST,
             new HttpEntity<>("{\"question\":\"内容是什么？\"}", jsonHeaders(userB)),
             String.class
@@ -221,7 +221,7 @@ class Milestone8AgentInfrastructureIntegrationTest {
 
     private AgenticQaResponse askAgentic(long videoId, Session session, String question) {
         ResponseEntity<AgenticQaResponse> response = restTemplate.exchange(
-            baseUrl("/api/videos/" + videoId + "/qa/agentic"),
+            baseUrl("/api/videos/" + videoId + "/qa"),
             HttpMethod.POST,
             new HttpEntity<>("{\"question\":\"" + question + "\"}", jsonHeaders(session)),
             AgenticQaResponse.class

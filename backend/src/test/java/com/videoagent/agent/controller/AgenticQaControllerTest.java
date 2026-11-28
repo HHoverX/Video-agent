@@ -1,5 +1,6 @@
 package com.videoagent.agent.controller;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -45,23 +46,27 @@ class AgenticQaControllerTest {
         when(agenticQaService.answerAgentic(7L, 5L, "Redis 作用？"))
             .thenReturn(new AgenticQaResponse(
                 "因为延迟低",
-                "SEMANTIC_SEARCH",
+                "LLM_PLANNER",
                 List.of("SEARCH_TRANSCRIPT"),
                 List.of(new AgenticCitation("TRANSCRIPT_SEARCH", 0L, 2000L, "Redis 缓存"))
             ));
 
-        mockMvc.perform(post("/api/videos/7/qa/agentic")
+        mockMvc.perform(post("/api/videos/7/qa")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"question\":\"Redis 作用？\"}"))
             .andExpect(status().isOk())
-            .andExpect(jsonPath("$.strategy").value("SEMANTIC_SEARCH"))
+            .andExpect(jsonPath("$.answer").value("因为延迟低"))
+            .andExpect(jsonPath("$.strategy").value("LLM_PLANNER"))
             .andExpect(jsonPath("$.toolsUsed[0]").value("SEARCH_TRANSCRIPT"))
-            .andExpect(jsonPath("$.citations[0].startMs").value(0));
+            .andExpect(jsonPath("$.citations[0].sourceType").value("TRANSCRIPT_SEARCH"))
+            .andExpect(jsonPath("$.citations[0].startMs").value(0))
+            .andExpect(jsonPath("$.citations[0].endMs").value(2000))
+            .andExpect(jsonPath("$.citations[0].text").value("Redis 缓存"));
     }
 
     @Test
     void shouldRejectBlankQuestion() throws Exception {
-        mockMvc.perform(post("/api/videos/7/qa/agentic")
+        mockMvc.perform(post("/api/videos/7/qa")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"question\":\"   \"}"))
             .andExpect(status().isBadRequest());
@@ -72,10 +77,30 @@ class AgenticQaControllerTest {
         when(agenticQaService.answerAgentic(anyLong(), anyLong(), anyString()))
             .thenThrow(new VideoAgentException(ErrorCode.VIDEO_NOT_FOUND));
 
-        mockMvc.perform(post("/api/videos/7/qa/agentic")
+        mockMvc.perform(post("/api/videos/7/qa")
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"question\":\"谁拍的？\"}"))
             .andExpect(status().isNotFound())
             .andExpect(jsonPath("$.code").value("VIDEO_NOT_FOUND"));
+    }
+
+    @Test
+    void shouldReturnConflictWhenSearchIndexIsNotReady() throws Exception {
+        when(agenticQaService.answerAgentic(7L, 5L, "Redis 作用？"))
+            .thenThrow(new VideoAgentException(ErrorCode.RAG_INDEX_NOT_READY));
+
+        mockMvc.perform(post("/api/videos/7/qa")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"question\":\"Redis 作用？\"}"))
+            .andExpect(status().isConflict())
+            .andExpect(jsonPath("$.code").value("RAG_INDEX_NOT_READY"));
+    }
+
+    @Test
+    void shouldNotExposeTheFormerAgenticRoute() throws Exception {
+        mockMvc.perform(post("/api/videos/7/qa/agentic")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"question\":\"Redis 作用？\"}"))
+            .andExpect(result -> assertThat(result.getHandler()).isNull());
     }
 }

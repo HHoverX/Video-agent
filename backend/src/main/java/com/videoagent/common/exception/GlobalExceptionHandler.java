@@ -15,6 +15,7 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.multipart.support.MissingServletRequestPartException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.time.Instant;
 
@@ -84,6 +85,19 @@ public class GlobalExceptionHandler {
             ErrorCode.VALIDATION_ERROR.httpStatus(),
             ErrorCode.VALIDATION_ERROR,
             ErrorCode.VALIDATION_ERROR.defaultMessage(),
+            request
+        );
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<ApiErrorResponse> handleNoResourceFound(
+        NoResourceFoundException exception,
+        HttpServletRequest request
+    ) {
+        return response(
+            ErrorCode.RESOURCE_NOT_FOUND.httpStatus(),
+            ErrorCode.RESOURCE_NOT_FOUND,
+            ErrorCode.RESOURCE_NOT_FOUND.defaultMessage(),
             request
         );
     }

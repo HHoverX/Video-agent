@@ -9,8 +9,8 @@ import VideoPlayer from '@/components/VideoPlayer.vue'
 import VideoQaPanel from '@/components/VideoQaPanel.vue'
 import { useAnalysisEvents } from '@/composables/useAnalysisEvents'
 import { getAnalysisTask, getCurrentAnalysisTask, startAnalysis } from '@/services/analysis'
-import { askAgenticQa, buildRagIndex, getRagStatus } from '@/services/rag'
-import type { AgenticQaResponse, RagIndexStatusResponse } from '@/services/rag'
+import { askVideoQa, buildRagIndex, getRagStatus } from '@/services/rag'
+import type { QaResponse, RagIndexStatusResponse } from '@/services/rag'
 import { getVideoChapters, getVideoKeyPoints, getVideoSummary } from '@/services/summary'
 import { getVideoTranscript } from '@/services/transcript'
 import { apiErrorMessage, getVideo } from '@/services/video'
@@ -45,7 +45,7 @@ const summaryError = ref('')
 const ragStatus = ref<RagIndexStatusResponse | null>(null)
 const qaLoading = ref(false)
 const qaError = ref('')
-const qaResult = ref<AgenticQaResponse | null>(null)
+const qaResult = ref<QaResponse | null>(null)
 const buildingIndex = ref(false)
 let pollTimer: number | undefined
 let fallbackPollCount = 0
@@ -147,7 +147,7 @@ async function handleAsk(question: string) {
   qaError.value = ''
   qaResult.value = null
   try {
-    qaResult.value = await askAgenticQa(videoId, normalizedQuestion)
+    qaResult.value = await askVideoQa(videoId, normalizedQuestion)
   } catch (error) {
     qaError.value = apiErrorMessage(error, '问答请求失败。')
   } finally {
@@ -246,10 +246,12 @@ async function handleTerminalTask(task: AnalysisTask) {
   stopAnalysisTransport()
   if (task.status === 'SUCCESS') {
     forgetTask()
+    qaError.value = ''
     await Promise.all([
       loadVideoMetadata(Number(route.params.id), pageLoadVersion),
       loadTranscript(),
       loadSummary(),
+      loadRagStatus(),
     ])
   } else {
     rememberTask(task.taskId)

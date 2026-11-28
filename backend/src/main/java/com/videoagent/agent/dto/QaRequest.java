@@ -1,4 +1,4 @@
-package com.videoagent.rag.dto;
+package com.videoagent.agent.dto;
 
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;

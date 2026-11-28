@@ -165,7 +165,6 @@ public class LangChain4jAgenticAnswerProvider implements AgenticAnswerProvider {
         ConversationHistory history,
         List<EvidenceItem> evidence
     ) {
-        String summary = history == null ? "" : history.summary();
         List<ConversationTurn> turns = history == null ? List.of() : history.recentTurns();
         List<PromptEvidence> promptEvidence = evidence.stream()
             .map(item -> new PromptEvidence(
@@ -173,7 +172,7 @@ public class LangChain4jAgenticAnswerProvider implements AgenticAnswerProvider {
             .toList();
         try {
             return objectMapper.writeValueAsString(new AnswerPrompt(
-                question, summary, turns, promptEvidence));
+                question, turns, promptEvidence));
         } catch (JsonProcessingException exception) {
             throw new VideoAgentException(
                 ErrorCode.INTERNAL_ERROR,
@@ -193,7 +192,6 @@ public class LangChain4jAgenticAnswerProvider implements AgenticAnswerProvider {
 
     private record AnswerPrompt(
         String currentQuestion,
-        String conversationSummary,
         List<ConversationTurn> conversationHistory,
         List<PromptEvidence> currentEvidence
     ) {

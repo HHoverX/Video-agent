@@ -51,12 +51,12 @@ class TranscriptRetrieverTest {
     void shouldPassQaTelemetryContextToQueryEmbedding() {
         QaTelemetryContext context = new QaTelemetryContext("request-1", 7L, 3L);
         float[] vector = new float[384];
-        when(embeddingProvider.embedQuery("question", context, QaTelemetryRoute.BASIC_RAG))
+        when(embeddingProvider.embedQuery("question", context, QaTelemetryRoute.AGENTIC))
             .thenReturn(vector);
 
-        retriever.retrieve(1L, 7L, "question", context, QaTelemetryRoute.BASIC_RAG);
+        retriever.retrieve(1L, 7L, "question", context, QaTelemetryRoute.AGENTIC);
 
-        verify(embeddingProvider).embedQuery("question", context, QaTelemetryRoute.BASIC_RAG);
+        verify(embeddingProvider).embedQuery("question", context, QaTelemetryRoute.AGENTIC);
     }
 
     @Test

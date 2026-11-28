@@ -132,7 +132,7 @@ class Milestone8AgentRealAiInfrastructureSmokeTest {
 
     private AgenticQaResponse askAgentic(long videoId, Session session, String question) {
         ResponseEntity<AgenticQaResponse> response = restTemplate.exchange(
-            baseUrl("/api/videos/" + videoId + "/qa/agentic"),
+            baseUrl("/api/videos/" + videoId + "/qa"),
             HttpMethod.POST,
             new HttpEntity<>("{\"question\":\"" + question + "\"}", jsonHeaders(session)),
             AgenticQaResponse.class

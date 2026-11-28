@@ -37,7 +37,7 @@ class EmbeddingProviderConfigurationTest {
         assertThat(provider.embedQuery(
             "question",
             new QaTelemetryContext("request-1", 7L, 3L),
-            QaTelemetryRoute.BASIC_RAG
+            QaTelemetryRoute.AGENTIC
         )).hasSize(384);
         assertThat(registry.find("videoagent.ai.provider.requests").counter()).isNull();
     }

@@ -7,14 +7,11 @@ import com.videoagent.common.exception.VideoAgentException;
 
 import org.springframework.stereotype.Component;
 
-import java.util.Locale;
-
 /**
  * Validates an LLM-produced plan before any tool runs. The LLM output is
  * untrusted input. The plan schema is closed (no arbitrary tools, no
  * userId/videoId), the action count is bounded, and every parameter is range
- * checked. An invalid plan fails the whole agentic request (the caller decides
- * whether to fall back to Basic QA).
+ * checked. An invalid plan triggers search fallback in the QA service.
  */
 @Component
 public class RetrievalPlanValidator {

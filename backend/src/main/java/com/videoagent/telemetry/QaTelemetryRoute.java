@@ -2,9 +2,7 @@ package com.videoagent.telemetry;
 
 /** Bounded QA routes used by logs and low-cardinality metric tags. */
 public enum QaTelemetryRoute {
-    BASIC_RAG("basic_rag"),
-    AGENTIC("agentic"),
-    AGENTIC_FALLBACK_BASIC("agentic_fallback_basic");
+    AGENTIC("agentic");
 
     private final String value;
 

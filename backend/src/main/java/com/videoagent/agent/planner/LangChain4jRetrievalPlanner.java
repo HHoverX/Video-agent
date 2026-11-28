@@ -170,11 +170,10 @@ public class LangChain4jRetrievalPlanner implements RetrievalPlannerProvider {
     }
 
     private String prompt(String question, ConversationHistory history, String compactState) {
-        String summary = history == null ? "" : history.summary();
         List<ConversationTurn> turns = history == null ? List.of() : history.recentTurns();
         try {
             return objectMapper.writeValueAsString(new PlannerPrompt(
-                question, summary, turns, compactState));
+                question, turns, compactState));
         } catch (JsonProcessingException exception) {
             throw new VideoAgentException(
                 ErrorCode.INTERNAL_ERROR,
@@ -202,7 +201,6 @@ public class LangChain4jRetrievalPlanner implements RetrievalPlannerProvider {
 
     private record PlannerPrompt(
         String currentQuestion,
-        String conversationSummary,
         List<ConversationTurn> conversationHistory,
         String compactVideoState
     ) {

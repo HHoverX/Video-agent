@@ -174,7 +174,10 @@ public class AgenticToolExecutor {
         long timeMs = action.timeMs();
         long windowMs = action.windowMs() == null ? properties.timeLookupWindowMs() : action.windowMs();
         long from = Math.max(0, timeMs - windowMs);
-        long to = timeMs + windowMs;
+        long to = timeMs + Math.min(windowMs, Long.MAX_VALUE - timeMs);
+        if (!context.hasTranscript()) {
+            return List.of();
+        }
         if (context.analysisTaskId() == null) {
             throw new VideoAgentException(ErrorCode.INTERNAL_ERROR, "当前字幕缺少 analysisTaskId");
         }

@@ -322,18 +322,15 @@ GET  /api/videos/{videoId}/key-points
 GET  /api/videos/{videoId}/rag/status
 POST /api/videos/{videoId}/rag/index
 POST /api/videos/{videoId}/qa
-POST /api/videos/{videoId}/qa/agentic
 ```
 
-Agentic QA 的会话记忆按 `userId + videoId` 隔离，使用以下 Redis v2 key：
+视频问答采用统一主链（规则快路由 + LLM Planner + Evidence ID 反查时间戳），会话记忆按 `userId + videoId` 隔离，使用 Redis 滑动窗口 List key：
 
 ```text
-videoagent:agentic-qa:memory:v2:{userId}:{videoId}:recent
-videoagent:agentic-qa:memory:v2:{userId}:{videoId}:summary
-videoagent:agentic-qa:memory:v2:{userId}:{videoId}:compact-lock
+videoagent:qa:memory:v3:{userId}:{videoId}
 ```
 
-主请求只追加 recent 并在达到阈值时向 JVM 有界线程池提交压缩检查，不等待摘要 LLM。压缩任务重新读取 Redis，通过带 TTL 的 token lock 和提交时 List 前缀校验，原子更新 summary 并裁掉已覆盖的旧 turns。失败或任务拒绝时保留原文；summary/history 只帮助理解指代和意图，当前 Evidence 仍是视频事实与 Citation 的唯一来源。
+每次问答成功后通过 Redis 事务原子执行 `RPUSH + LTRIM -maxTurns -1 + EXPIRE ttl`（默认保留最近 5 轮、TTL 24 小时），读取时按字符预算从最新轮回溯截断；Redis 故障时静默降级为空历史，不阻塞问答主流程。会话历史只用于多轮指代消解，当前 Evidence 仍是视频事实与 Citation 的唯一来源。
 
 ## 数据库与迁移
 

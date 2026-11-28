@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.videoagent.analysis.repository.AnalysisTaskRepository;
 import com.videoagent.auth.repository.AppUserRepository;
-import com.videoagent.rag.dto.QaResponse;
+import com.videoagent.agent.dto.AgenticQaResponse;
 import com.videoagent.rag.dto.RagIndexStatusResponse;
 import com.videoagent.rag.entity.VideoRagIndexEntity;
 import com.videoagent.rag.repository.VideoRagIndexRepository;
@@ -136,7 +136,7 @@ class Milestone8RagInfrastructureIntegrationTest {
         assertThat(index).isNotNull();
         assertThat(index.getChunkCount()).isGreaterThan(0);
 
-        QaResponse qa = askQa(videoId, userA, "Redis 用于什么？");
+        AgenticQaResponse qa = askQa(videoId, userA, "Redis 用于什么？");
         assertThat(qa.answer()).contains("Redis");
         assertThat(qa.citations()).isNotEmpty();
         assertThat(qa.citations().getFirst().startMs()).isGreaterThanOrEqualTo(0);
@@ -170,7 +170,7 @@ class Milestone8RagInfrastructureIntegrationTest {
         assertThat(builtB.chunkCount()).isGreaterThan(0);
 
         // QA through the READY RAG index.
-        QaResponse qa = askQa(videoA, userA, "Redis 用来做什么？");
+        AgenticQaResponse qa = askQa(videoA, userA, "Redis 用来做什么？");
         assertThat(qa.answer()).isNotBlank();
         assertThat(qa.citations()).isNotEmpty();
 
@@ -221,12 +221,12 @@ class Milestone8RagInfrastructureIntegrationTest {
         return response.getBody();
     }
 
-    private QaResponse askQa(long videoId, Session session, String question) {
-        ResponseEntity<QaResponse> response = restTemplate.exchange(
+    private AgenticQaResponse askQa(long videoId, Session session, String question) {
+        ResponseEntity<AgenticQaResponse> response = restTemplate.exchange(
             baseUrl("/api/videos/" + videoId + "/qa"),
             HttpMethod.POST,
             new HttpEntity<>("{\"question\":\"" + question + "\"}", jsonHeaders(session)),
-            QaResponse.class
+            AgenticQaResponse.class
         );
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         return response.getBody();

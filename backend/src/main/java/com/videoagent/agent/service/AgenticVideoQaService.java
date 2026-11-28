@@ -12,16 +12,16 @@ import com.videoagent.agent.plan.RetrievalAction;
 import com.videoagent.agent.plan.RetrievalPlan;
 import com.videoagent.agent.plan.RetrievalPlanValidator;
 import com.videoagent.agent.plan.RetrievalStrategy;
+import com.videoagent.agent.plan.RetrievalTool;
 import com.videoagent.agent.planner.RetrievalPlannerProvider;
+import com.videoagent.agent.planner.RuleBasedRetrievalRouter;
 import com.videoagent.agent.qa.AgenticAnswerProvider;
 import com.videoagent.agent.qa.AgenticQaResult;
 import com.videoagent.agent.tool.AgenticToolExecutor;
 import com.videoagent.common.exception.ErrorCode;
 import com.videoagent.common.exception.VideoAgentException;
-import com.videoagent.rag.dto.QaResponse;
 import com.videoagent.rag.entity.VideoRagIndexEntity;
 import com.videoagent.rag.service.RagIndexService;
-import com.videoagent.rag.service.VideoQaService;
 import com.videoagent.summary.service.VideoSummaryService;
 import com.videoagent.telemetry.QaTelemetryContext;
 import com.videoagent.telemetry.QaTelemetryRoute;
@@ -38,6 +38,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
@@ -45,9 +46,7 @@ import java.util.concurrent.TimeUnit;
  * Agentic video QA: plan -> validate -> execute tools -> normalize evidence ->
  * synthesize -> validate citations. Ownership is enforced at the boundary and
  * every tool runs inside the server-bound context, so the LLM can never select
- * a user or video. Only transient planner failures and invalid planner output
- * fall back to M8.1 Basic QA; provider authentication/configuration failures
- * are propagated instead of being silently hidden.
+ * a user or video. Planner failures fall back to transcript search.
  */
 @Service
 public class AgenticVideoQaService {
@@ -63,7 +62,7 @@ public class AgenticVideoQaService {
     private final AgenticToolExecutor toolExecutor;
     private final EvidenceNormalizer evidenceNormalizer;
     private final AgenticAnswerProvider answerProvider;
-    private final VideoQaService basicQaService;
+    private final RuleBasedRetrievalRouter ruleRouter;
     private final ConversationMemory conversationMemory;
 
     public AgenticVideoQaService(
@@ -76,7 +75,7 @@ public class AgenticVideoQaService {
         AgenticToolExecutor toolExecutor,
         EvidenceNormalizer evidenceNormalizer,
         AgenticAnswerProvider answerProvider,
-        VideoQaService basicQaService,
+        RuleBasedRetrievalRouter ruleRouter,
         ConversationMemory conversationMemory
     ) {
         this.ownershipService = ownershipService;
@@ -88,14 +87,14 @@ public class AgenticVideoQaService {
         this.toolExecutor = toolExecutor;
         this.evidenceNormalizer = evidenceNormalizer;
         this.answerProvider = answerProvider;
-        this.basicQaService = basicQaService;
+        this.ruleRouter = ruleRouter;
         this.conversationMemory = conversationMemory;
     }
 
     public AgenticQaResponse answerAgentic(long videoId, long userId, String question) {
         long startedAtNanos = System.nanoTime();
         QaTelemetryContext telemetryContext = QaTelemetryContext.newRequest(videoId);
-        boolean completionDelegatedToBasic = false;
+        boolean fallback = false;
         int toolActionCount = 0;
         int evidenceCount = 0;
         String outcome = "failure";
@@ -107,41 +106,41 @@ public class AgenticVideoQaService {
             List<VideoTranscriptSegmentEntity> segments = segmentRepository.findLatestSuccessfulByVideoId(videoId);
             AgenticQaContext context = buildContext(videoId, userId, segments);
             telemetryContext = telemetryContext.withAnalysisTaskId(context.analysisTaskId());
-            if (segments.isEmpty()) {
-                completionDelegatedToBasic = true;
-                AgenticQaResponse response = fallbackToBasic(
-                    videoId, userId, question, telemetryContext);
-                return rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext);
+            if (!context.hasTranscript() && !context.hasSummary()) {
+                throw new VideoAgentException(ErrorCode.RAG_INDEX_NOT_READY);
             }
-
-            RetrievalPlan plan;
-            List<RetrievalAction> actions;
+            Long latestEndMs = segments.stream()
+                .map(VideoTranscriptSegmentEntity::getEndMs)
+                .filter(Objects::nonNull)
+                .max(Long::compareTo)
+                .orElse(null);
+            List<RetrievalAction> actions = ruleRouter.route(context, question, history, latestEndMs);
             RetrievalStrategy strategy;
-            try {
-                plan = planner.plan(context, question, history, telemetryContext);
-                planValidator.validate(plan, context);
-                actions = plan.actions().stream().distinct().toList();
-                strategy = RetrievalStrategy.derive(actions);
-            } catch (RuntimeException plannerFailure) {
-                if (!isFallbackEligible(plannerFailure)) {
-                    throw plannerFailure;
+            if (!actions.isEmpty()) {
+                strategy = actions.getFirst().tool() == RetrievalTool.GET_TRANSCRIPT_BY_TIME
+                    ? RetrievalStrategy.RULE_TIME : RetrievalStrategy.RULE_SUMMARY;
+            } else {
+                try {
+                    RetrievalPlan plan = planner.plan(context, question, history, telemetryContext);
+                    planValidator.validate(plan, context);
+                    actions = plan.actions().stream().distinct().toList();
+                    strategy = RetrievalStrategy.LLM_PLANNER;
+                } catch (RuntimeException plannerFailure) {
+                    if (!isFallbackEligible(plannerFailure)) {
+                        throw plannerFailure;
+                    }
+                    ErrorCode errorCode = plannerFailure instanceof VideoAgentException exception
+                        ? exception.errorCode()
+                        : ErrorCode.INTERNAL_ERROR;
+                    log.warn("event=qa.planner.fallback requestId={} videoId={} errorCode={} exceptionClass={}",
+                        telemetryContext.requestId(), videoId, errorCode, plannerFailure.getClass().getSimpleName());
+                    actions = List.of(RetrievalAction.search(question));
+                    strategy = RetrievalStrategy.FALLBACK_SEARCH;
+                    fallback = true;
                 }
-                ErrorCode errorCode = plannerFailure instanceof VideoAgentException exception
-                    ? exception.errorCode()
-                    : ErrorCode.INTERNAL_ERROR;
-                log.warn("[requestId={}][userId={}][videoId={}][analysisTaskId={}][errorCode={}][exceptionClass={}] agentic planner failed; using BASIC_FALLBACK",
-                    telemetryContext.requestId(), userId, videoId, telemetryContext.analysisTaskId(), errorCode,
-                    plannerFailure.getClass().getSimpleName());
-                completionDelegatedToBasic = true;
-                AgenticQaResponse response = fallbackToBasic(
-                    videoId, userId, question, telemetryContext);
-                return rememberSuccessfulTurn(userId, videoId, question, response, telemetryContext);
             }
 
-            List<String> toolsUsed = actions.stream()
-                .filter(a -> a != null && a.tool() != null)
-                .map(a -> a.tool().name())
-                .toList();
+            List<String> toolsUsed = actions.stream().map(action -> action.tool().name()).toList();
             toolActionCount = toolsUsed.size();
 
             List<EvidenceItem> rawEvidence = toolExecutor.execute(context, actions, telemetryContext);
@@ -196,13 +195,11 @@ public class AgenticVideoQaService {
             errorCategory = exception.errorCode().name();
             throw exception;
         } finally {
-            if (!completionDelegatedToBasic) {
-                long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos);
-                log.info("event=ai.qa_request requestId={} videoId={} analysisTaskId={} route={} totalDurationMs={} outcome={} errorCategory={} fallback={} toolActionCount={} evidenceCount={}",
-                    telemetryContext.requestId(), telemetryContext.videoId(), telemetryContext.analysisTaskId(),
-                    QaTelemetryRoute.AGENTIC.value(), durationMs, outcome, errorCategory, false,
-                    toolActionCount, evidenceCount);
-            }
+            long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos);
+            log.info("event=ai.qa_request requestId={} videoId={} analysisTaskId={} route={} totalDurationMs={} outcome={} errorCategory={} fallback={} toolActionCount={} evidenceCount={}",
+                telemetryContext.requestId(), telemetryContext.videoId(), telemetryContext.analysisTaskId(),
+                QaTelemetryRoute.AGENTIC.value(), durationMs, outcome, errorCategory, fallback,
+                toolActionCount, evidenceCount);
         }
     }
 
@@ -223,34 +220,6 @@ public class AgenticVideoQaService {
             !segments.isEmpty(),
             hasSummary,
             ragStatus
-        );
-    }
-
-    private AgenticQaResponse fallbackToBasic(
-        long videoId,
-        long userId,
-        String question,
-        QaTelemetryContext telemetryContext
-    ) {
-        QaResponse basic = basicQaService.answerWithContext(
-            videoId,
-            userId,
-            question,
-            telemetryContext,
-            QaTelemetryRoute.AGENTIC_FALLBACK_BASIC
-        );
-        List<AgenticCitation> citations = basic.citations() == null
-            ? List.of()
-            : basic.citations().stream()
-                .map(c -> new AgenticCitation("TRANSCRIPT_SEARCH", c.startMs(), c.endMs(), c.text()))
-                .toList();
-        log.info("[requestId={}][userId={}][videoId={}][strategy=BASIC_FALLBACK] agentic qa fell back to basic qa",
-            telemetryContext.requestId(), userId, videoId);
-        return new AgenticQaResponse(
-            basic.answer(),
-            "BASIC_FALLBACK",
-            List.of(),
-            citations
         );
     }
 

@@ -117,6 +117,16 @@ class RetrievalPlanValidatorTest {
     }
 
     @Test
+    void shouldAcceptMultipleValidActionsAcrossToolsWithinLimit() {
+        RetrievalPlan multiTime = new RetrievalPlan("TIME_LOOKUP", "TIME_LOOKUP",
+            List.of(RetrievalAction.byTime(60_000, 15_000), RetrievalAction.byTime(180_000, 15_000)));
+        RetrievalPlan mixed = new RetrievalPlan("MIXED", "MIXED",
+            List.of(RetrievalAction.summary(), RetrievalAction.search("Redis")));
+        assertThatCode(() -> validator.validate(multiTime, context)).doesNotThrowAnyException();
+        assertThatCode(() -> validator.validate(mixed, context)).doesNotThrowAnyException();
+    }
+
+    @Test
     void shouldAcceptTimeToolWithDefaultWindow() {
         RetrievalPlan plan = new RetrievalPlan("TIME_LOOKUP", "TIME_LOOKUP",
             List.of(new RetrievalAction(RetrievalTool.GET_TRANSCRIPT_BY_TIME, null, 200_000L, null)));

@@ -2,14 +2,14 @@
 import { computed, ref } from 'vue'
 
 import { formatTimestamp } from '@/utils/formatTimestamp'
-import type { AgenticQaResponse, RagIndexStatusResponse } from '@/services/rag'
+import type { QaResponse, RagIndexStatusResponse } from '@/services/rag'
 
 const props = defineProps<{
   ragStatus: RagIndexStatusResponse | null
   loading: boolean
   building: boolean
   error: string
-  result: AgenticQaResponse | null
+  result: QaResponse | null
 }>()
 
 const emit = defineEmits<{

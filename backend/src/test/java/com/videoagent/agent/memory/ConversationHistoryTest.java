@@ -9,29 +9,20 @@ import java.util.List;
 class ConversationHistoryTest {
 
     @Test
-    void shouldPreferRecentCompleteTurnsThenUseRemainingBudgetForSummary() {
-        ConversationTurn oldest = new ConversationTurn("old-question", "old-answer");
-        ConversationTurn newest = new ConversationTurn("new-question", "new-answer");
-        int newestChars = newest.question().length() + newest.answer().length();
+    void keepsNewestTurnsInChronologicalOrderWithinBudget() {
+        var oldest = new ConversationTurn("first question", "first answer");
+        var middle = new ConversationTurn("middle", "answer");
+        var newest = new ConversationTurn("latest", "answer");
 
-        ConversationHistory bounded = new ConversationHistory(
-            "0123456789",
-            List.of(oldest, newest)
-        ).boundedTo(newestChars + 4);
-
-        assertThat(bounded.recentTurns()).containsExactly(newest);
-        assertThat(bounded.summary()).isEqualTo("6789");
+        assertThat(new ConversationHistory(List.of(oldest, middle, newest)).boundedTo(24).recentTurns())
+            .containsExactly(middle, newest);
     }
 
     @Test
-    void shouldTruncateSingleOversizedNewestTurnWithoutChangingStoredHistory() {
-        ConversationTurn newest = new ConversationTurn("question", "answer");
-        ConversationHistory original = new ConversationHistory("summary", List.of(newest));
+    void truncatesOversizeNewestTurn() {
+        var newest = new ConversationTurn("question", "long answer");
 
-        ConversationHistory bounded = original.boundedTo(10);
-
-        assertThat(bounded.summary()).isEmpty();
-        assertThat(bounded.recentTurns()).containsExactly(new ConversationTurn("question", "an"));
-        assertThat(original.recentTurns()).containsExactly(newest);
+        assertThat(new ConversationHistory(List.of(newest)).boundedTo(10).recentTurns())
+            .containsExactly(new ConversationTurn("question", "lo"));
     }
 }

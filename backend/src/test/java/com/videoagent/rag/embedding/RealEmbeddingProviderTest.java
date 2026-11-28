@@ -125,14 +125,14 @@ class RealEmbeddingProviderTest {
         float[] vector = provider.embedQuery(
             "question",
             new QaTelemetryContext("request-1", 7L, 3L),
-            QaTelemetryRoute.BASIC_RAG
+            QaTelemetryRoute.AGENTIC
         );
 
         assertThat(vector).containsExactly(1.0f, 2.0f);
         assertThat(requestCount.get()).isOne();
         assertThat(meterRegistry.get("videoagent.ai.provider.requests")
             .tag("scope", "qa").tag("stage", "embedding_query")
-            .tag("mode", "basic_rag").tag("outcome", "success").counter().count()).isEqualTo(1.0d);
+            .tag("mode", "agentic").tag("outcome", "success").counter().count()).isEqualTo(1.0d);
         assertThat(meterRegistry.get("videoagent.ai.input.scale")
             .tag("scope", "qa").tag("stage", "embedding_query")
             .tag("input_type", "query_chars").summary().totalAmount()).isEqualTo(8.0d);
@@ -147,7 +147,7 @@ class RealEmbeddingProviderTest {
         assertThatThrownBy(() -> provider(new AiUsageMetrics(failingRegistry)).embedQuery(
             "question",
             new QaTelemetryContext("request-1", 7L, 3L),
-            QaTelemetryRoute.BASIC_RAG
+            QaTelemetryRoute.AGENTIC
         )).isInstanceOfSatisfying(VideoAgentException.class, exception ->
             assertThat(exception.errorCode()).isEqualTo(ErrorCode.EMBEDDING_REQUEST_FAILED));
     }

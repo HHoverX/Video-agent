@@ -1,8 +1,8 @@
 package com.videoagent.agent.controller;
 
 import com.videoagent.agent.dto.AgenticQaResponse;
+import com.videoagent.agent.dto.QaRequest;
 import com.videoagent.agent.service.AgenticVideoQaService;
-import com.videoagent.rag.dto.QaRequest;
 import com.videoagent.security.CurrentUserAccessor;
 
 import jakarta.validation.Valid;
@@ -14,7 +14,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
-@RequestMapping("/api/videos/{videoId}/qa/agentic")
+@RequestMapping("/api/videos/{videoId}/qa")
 public class AgenticQaController {
 
     private final AgenticVideoQaService agenticQaService;

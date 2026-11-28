@@ -3,7 +3,7 @@ package com.videoagent.rag;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.videoagent.auth.repository.AppUserRepository;
-import com.videoagent.rag.dto.QaResponse;
+import com.videoagent.agent.dto.AgenticQaResponse;
 import com.videoagent.rag.dto.RagIndexStatusResponse;
 import com.videoagent.testsupport.TestAuthClient;
 import com.videoagent.testsupport.TestAuthClient.Session;
@@ -108,11 +108,11 @@ class Milestone8RealAiInfrastructureSmokeTest {
         // Ask about a specific fact that only exists in segment index 50, so the
         // retrieval must find that chunk and the citation must cover its time
         // range (~50-51 seconds). This is what a human verifies on the answer.
-        ResponseEntity<QaResponse> qa = restTemplate.exchange(
+        ResponseEntity<AgenticQaResponse> qa = restTemplate.exchange(
             baseUrl("/api/videos/" + videoId + "/qa"),
             HttpMethod.POST,
             new HttpEntity<>("{\"question\":\"为什么选择 Redis 作为任务进度缓存？\"}", jsonHeaders(session)),
-            QaResponse.class
+            AgenticQaResponse.class
         );
         assertThat(qa.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(qa.getBody().answer()).isNotBlank();

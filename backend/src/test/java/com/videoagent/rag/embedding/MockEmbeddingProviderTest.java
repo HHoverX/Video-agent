@@ -26,7 +26,7 @@ class MockEmbeddingProviderTest {
         float[] withContext = provider.embedQuery(
             "Redis 用于缓存进度",
             new QaTelemetryContext("request-1", 7L, 3L),
-            QaTelemetryRoute.BASIC_RAG
+            QaTelemetryRoute.AGENTIC
         );
 
         assertThat(withContext).containsExactly(original);
