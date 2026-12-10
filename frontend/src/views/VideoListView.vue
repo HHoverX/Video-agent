@@ -109,7 +109,7 @@ onMounted(loadVideos)
 </script>
 
 <template>
-  <section class="page-section">
+  <section class="page-section library-page">
     <div class="page-heading">
       <div>
         <p class="eyebrow">VIDEO LIBRARY</p>
