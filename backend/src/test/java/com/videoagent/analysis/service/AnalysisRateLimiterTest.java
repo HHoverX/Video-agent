@@ -49,5 +49,19 @@ class AnalysisRateLimiterTest {
             .thenThrow(new DataAccessResourceFailureException("redis down"));
 
         limiter.checkAllowed(7L);
+        limiter.checkManualRetryAllowed(7L, 88L);
+    }
+
+    @Test
+    void shouldAllowAndRejectManualRetryBasedOnRedisCounterScript() {
+        when(redisTemplate.execute(any(), anyList(), any(Object[].class)))
+            .thenReturn(1L, 0L);
+
+        limiter.checkManualRetryAllowed(7L, 88L);
+
+        assertThatThrownBy(() -> limiter.checkManualRetryAllowed(7L, 88L))
+            .isInstanceOfSatisfying(VideoAgentException.class, exception ->
+                assertThat(exception.errorCode()).isEqualTo(ErrorCode.ANALYSIS_MANUAL_RETRY_LIMIT_EXCEEDED)
+            );
     }
 }

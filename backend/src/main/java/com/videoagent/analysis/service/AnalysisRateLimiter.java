@@ -17,6 +17,19 @@ public class AnalysisRateLimiter {
 
     private static final Logger log = LoggerFactory.getLogger(AnalysisRateLimiter.class);
     private static final String KEY_PREFIX = "videoagent:analysis:rate:";
+    private static final String MANUAL_RETRY_KEY_PREFIX = "videoagent:analysis:manual-retry:";
+    private static final DefaultRedisScript<Long> MANUAL_RETRY_LIMIT = new DefaultRedisScript<>("""
+        local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+        local limit = tonumber(ARGV[1])
+        if current >= limit then
+            return 0
+        end
+        local updated = redis.call('INCR', KEYS[1])
+        if updated == 1 then
+            redis.call('PEXPIRE', KEYS[1], ARGV[2])
+        end
+        return 1
+        """, Long.class);
     private static final DefaultRedisScript<Long> TOKEN_BUCKET = new DefaultRedisScript<>("""
         local time = redis.call('TIME')
         local now = time[1] * 1000 + math.floor(time[2] / 1000)
@@ -79,8 +92,39 @@ public class AnalysisRateLimiter {
         }
     }
 
+    public void checkManualRetryAllowed(long userId, long taskId) {
+        AnalysisProtectionProperties.ManualRetry limit = properties.manualRetry();
+        try {
+            Long allowed = redisTemplate.execute(
+                MANUAL_RETRY_LIMIT,
+                List.of(manualRetryKey(taskId)),
+                limit.maxRetries().toString(),
+                Long.toString(limit.window().toMillis())
+            );
+            if (!Long.valueOf(1L).equals(allowed)) {
+                log.info("[userId={}][taskId={}][stage=ANALYSIS_MANUAL_RETRY_LIMIT] manual retry rejected (limit={})",
+                    userId, taskId, limit.maxRetries());
+                throw new VideoAgentException(
+                    ErrorCode.ANALYSIS_MANUAL_RETRY_LIMIT_EXCEEDED,
+                    "该视频手动重试次数已达上限（" + limit.maxRetries() + " 次），请稍后再试"
+                );
+            }
+        } catch (DataAccessException exception) {
+            log.warn(
+                "[userId={}][taskId={}][stage=ANALYSIS_MANUAL_RETRY_LIMIT][exceptionClass={}] Redis unavailable; allowing manual retry",
+                userId,
+                taskId,
+                exception.getClass().getSimpleName()
+            );
+        }
+    }
+
     static String key(long userId) {
         return KEY_PREFIX + userId;
+    }
+
+    static String manualRetryKey(long taskId) {
+        return MANUAL_RETRY_KEY_PREFIX + taskId;
     }
 
     static long bucketTtlMillis(AnalysisProtectionProperties.RateLimit limit) {

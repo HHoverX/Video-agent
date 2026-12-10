@@ -34,6 +34,7 @@ class AnalysisTaskPersistenceServiceTest {
 
     private final VideoOwnershipService ownershipService = mock(VideoOwnershipService.class);
     private final AnalysisTaskRepository taskRepository = mock(AnalysisTaskRepository.class);
+    private final AnalysisRateLimiter rateLimiter = mock(AnalysisRateLimiter.class);
     private AnalysisTaskPersistenceService service;
 
     @BeforeEach
@@ -49,7 +50,8 @@ class AnalysisTaskPersistenceServiceTest {
             ownershipService,
             taskRepository,
             properties,
-            new AnalysisProtectionProperties(null, 3)
+            new AnalysisProtectionProperties(null, 3),
+            rateLimiter
         );
     }
 
@@ -218,6 +220,40 @@ class AnalysisTaskPersistenceServiceTest {
         assertThat(second.task().getId()).isEqualTo(first.task().getId());
         assertThat(second.task().getProcessingGeneration()).isEqualTo(5);
         verify(taskRepository).restartFailedForGeneration(anyLong(), anyInt(), any());
+    }
+
+    @Test
+    void shouldRejectManualRetryWhenRedisLimitIsExceeded() {
+        when(ownershipService.requireOwned(7L, 5L)).thenReturn(new VideoEntity());
+        AnalysisTaskEntity failed = existingTask(AnalysisStatus.FAILED, 4);
+        when(taskRepository.findByBusinessKey(7L, "FRAMEWORK", "m3-simulation-v1"))
+            .thenReturn(failed);
+        when(taskRepository.restartFailedForGeneration(anyLong(), anyInt(), any()))
+            .thenReturn(1);
+        org.mockito.Mockito.doThrow(new VideoAgentException(ErrorCode.ANALYSIS_MANUAL_RETRY_LIMIT_EXCEEDED))
+            .when(rateLimiter).checkManualRetryAllowed(5L, 88L);
+
+        assertThatThrownBy(() -> service.prepareStart(7L, 5L))
+            .isInstanceOfSatisfying(VideoAgentException.class, exception ->
+                assertThat(exception.errorCode()).isEqualTo(ErrorCode.ANALYSIS_MANUAL_RETRY_LIMIT_EXCEEDED)
+            );
+    }
+
+    @Test
+    void shouldNotConsumeManualRetryQuotaWhenConcurrentRequestAlreadyRestartedTask() {
+        when(ownershipService.requireOwned(7L, 5L)).thenReturn(new VideoEntity());
+        AnalysisTaskEntity failed = existingTask(AnalysisStatus.FAILED, 4);
+        AnalysisTaskEntity alreadyRestarted = existingTask(AnalysisStatus.RETRY_WAITING, 5);
+        when(taskRepository.findByBusinessKey(7L, "FRAMEWORK", "m3-simulation-v1"))
+            .thenReturn(failed);
+        when(taskRepository.restartFailedForGeneration(anyLong(), anyInt(), any()))
+            .thenReturn(0);
+        when(taskRepository.selectById(88L)).thenReturn(alreadyRestarted);
+
+        StartDecision decision = service.prepareStart(7L, 5L);
+
+        assertThat(decision.action()).isEqualTo(StartAction.NONE);
+        verify(rateLimiter, never()).checkManualRetryAllowed(anyLong(), anyLong());
     }
 
     private AnalysisTaskEntity existingTask(AnalysisStatus status, int generation) {

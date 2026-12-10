@@ -8,6 +8,7 @@ import com.videoagent.common.exception.ErrorCode;
 import com.videoagent.common.exception.VideoAgentException;
 import com.videoagent.video.service.VideoOwnershipService;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -30,17 +31,30 @@ public class AnalysisTaskPersistenceService {
     private final AnalysisTaskRepository analysisTaskRepository;
     private final AnalysisProperties properties;
     private final AnalysisProtectionProperties protectionProperties;
+    private final AnalysisRateLimiter rateLimiter;
 
-    public AnalysisTaskPersistenceService(
+    AnalysisTaskPersistenceService(
         VideoOwnershipService ownershipService,
         AnalysisTaskRepository analysisTaskRepository,
         AnalysisProperties properties,
         AnalysisProtectionProperties protectionProperties
     ) {
+        this(ownershipService, analysisTaskRepository, properties, protectionProperties, null);
+    }
+
+    @Autowired
+    public AnalysisTaskPersistenceService(
+        VideoOwnershipService ownershipService,
+        AnalysisTaskRepository analysisTaskRepository,
+        AnalysisProperties properties,
+        AnalysisProtectionProperties protectionProperties,
+        AnalysisRateLimiter rateLimiter
+    ) {
         this.ownershipService = ownershipService;
         this.analysisTaskRepository = analysisTaskRepository;
         this.properties = properties;
         this.protectionProperties = protectionProperties;
+        this.rateLimiter = rateLimiter;
     }
 
     @Transactional
@@ -53,7 +67,7 @@ public class AnalysisTaskPersistenceService {
             properties.modelVersion()
         );
         if (existing != null && !AnalysisStatus.FAILED.name().equals(existing.getStatus())) {
-            return prepareExisting(existing);
+            return prepareExisting(existing, userId);
         }
 
         if (analysisTaskRepository.countActiveByUserId(userId) >= protectionProperties.maxActivePerUser()) {
@@ -63,7 +77,7 @@ public class AnalysisTaskPersistenceService {
             );
         }
         if (existing != null) {
-            return prepareExisting(existing);
+            return prepareExisting(existing, userId);
         }
 
         LocalDateTime now = LocalDateTime.now();
@@ -99,7 +113,7 @@ public class AnalysisTaskPersistenceService {
         }
     }
 
-    private StartDecision prepareExisting(AnalysisTaskEntity task) {
+    private StartDecision prepareExisting(AnalysisTaskEntity task, long userId) {
         if (!AnalysisStatus.FAILED.name().equals(task.getStatus())) {
             return new StartDecision(task, StartAction.NONE);
         }
@@ -117,6 +131,9 @@ public class AnalysisTaskPersistenceService {
                 return new StartDecision(concurrent, StartAction.NONE);
             }
             throw new IllegalStateException("Failed analysis task could not be restarted, taskId=" + task.getId());
+        }
+        if (rateLimiter != null) {
+            rateLimiter.checkManualRetryAllowed(userId, task.getId());
         }
 
         task.setStatus(AnalysisStatus.RETRY_WAITING.name());

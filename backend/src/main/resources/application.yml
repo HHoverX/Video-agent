@@ -57,6 +57,9 @@ videoagent:
     max-video-duration: ${ANALYSIS_MAX_VIDEO_DURATION:60m}
     protection:
       max-active-per-user: ${ANALYSIS_MAX_ACTIVE_PER_USER:3}
+      manual-retry:
+        max-retries: ${ANALYSIS_MANUAL_RETRY_MAX:3}
+        window: ${ANALYSIS_MANUAL_RETRY_WINDOW:1h}
       rate-limit:
         capacity: ${ANALYSIS_RATE_LIMIT_CAPACITY:60}
         refill-tokens: ${ANALYSIS_RATE_LIMIT_REFILL_TOKENS:10}
