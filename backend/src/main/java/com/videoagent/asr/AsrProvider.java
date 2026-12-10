@@ -12,4 +12,12 @@ public interface AsrProvider {
     ) {
         return transcribe(audioSource);
     }
+
+    default TranscriptionResult transcribe(
+        AudioSource audioSource,
+        AnalysisTelemetryContext telemetryContext,
+        AsrProgressListener progressListener
+    ) {
+        return transcribe(audioSource, telemetryContext);
+    }
 }

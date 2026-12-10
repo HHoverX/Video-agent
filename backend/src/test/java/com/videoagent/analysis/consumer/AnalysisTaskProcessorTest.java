@@ -27,6 +27,7 @@ import com.videoagent.analysis.service.AnalysisRetryCoordinator;
 import com.videoagent.analysis.service.AnalysisRetryCoordinator.RetryOutcome;
 import com.videoagent.analysis.service.TerminalNotifier;
 import com.videoagent.analysis.service.ActiveAnalysisLeaseRegistry;
+import com.videoagent.asr.AsrProgressListener;
 import com.videoagent.asr.AsrProvider;
 import com.videoagent.asr.AudioSource;
 import com.videoagent.asr.TranscriptSegment;
@@ -155,7 +156,7 @@ class AnalysisTaskProcessorTest {
         when(mediaProcessor.probeDurationSeconds(source)).thenReturn(OptionalInt.of(2));
         when(videoRepository.updateDurationSecondsIfMissing(eq(7L), eq(2), any(LocalDateTime.class)))
             .thenReturn(1);
-        when(asrProvider.transcribe(eq(new AudioSource(audio, 2)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 2)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(transcription);
         when(summaryProvider.summarize(any())).thenReturn(summaryResult());
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
@@ -169,7 +170,7 @@ class AnalysisTaskProcessorTest {
         verify(mediaProcessor).extractAudio(source, audio);
         ArgumentCaptor<AnalysisTelemetryContext> telemetryContextCaptor =
             ArgumentCaptor.forClass(AnalysisTelemetryContext.class);
-        verify(asrProvider).transcribe(eq(new AudioSource(audio, 2)), telemetryContextCaptor.capture());
+        verify(asrProvider).transcribe(eq(new AudioSource(audio, 2)), telemetryContextCaptor.capture(), any(AsrProgressListener.class));
         assertThat(telemetryContextCaptor.getValue())
             .isEqualTo(new AnalysisTelemetryContext(101L, 7L, 1, 0));
         verify(workspace).close();
@@ -185,7 +186,7 @@ class AnalysisTaskProcessorTest {
         verify(progressUpdateService, times(8)).update(eq(101L), eq(7L), progressCaptor.capture());
         List<AnalysisProgressSnapshot> snapshots = progressCaptor.getAllValues();
         assertThat(snapshots).extracting(AnalysisProgressSnapshot::progress)
-            .containsExactly(10, 35, 70, 75, 85, 95, 97, 99);
+            .containsExactly(10, 35, 35, 75, 85, 95, 97, 99);
         assertThat(snapshots).extracting(AnalysisProgressSnapshot::stage)
             .containsExactly(
                 "PREPARING", "EXTRACTING_AUDIO", "TRANSCRIBING", "TRANSCRIPT_SAVED",
@@ -395,7 +396,7 @@ class AnalysisTaskProcessorTest {
         when(workspace.audioFile()).thenReturn(audio);
         when(mediaProcessor.probeDurationSeconds(source)).thenReturn(OptionalInt.empty());
         when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
-        when(asrProvider.transcribe(eq(new AudioSource(audio)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(transcription);
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
         when(summaryService.taskHasPersistedSummary(101L)).thenReturn(true);
@@ -405,7 +406,7 @@ class AnalysisTaskProcessorTest {
         verify(mediaProcessor).probeDurationSeconds(source);
         verify(videoRepository, never()).updateDurationSecondsIfMissing(anyLong(), anyInt(), any());
         verify(mediaProcessor).extractAudio(source, audio);
-        verify(asrProvider).transcribe(eq(new AudioSource(audio)), any(AnalysisTelemetryContext.class));
+        verify(asrProvider).transcribe(eq(new AudioSource(audio)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class));
         verify(repository).markSuccess(eq(101L), eq(1), any(LocalDateTime.class));
     }
 
@@ -488,7 +489,7 @@ class AnalysisTaskProcessorTest {
         when(workspace.audioFile()).thenReturn(audio);
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
         when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
-        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(transcription);
         when(summaryProvider.summarize(any())).thenThrow(
             new VideoAgentException(ErrorCode.LLM_SUMMARY_FAILED, "provider unavailable")
@@ -530,7 +531,7 @@ class AnalysisTaskProcessorTest {
         when(workspace.audioFile()).thenReturn(audio);
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
         when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
-        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(transcription);
         when(summaryProvider.summarize(any())).thenThrow(
             new VideoAgentException(ErrorCode.LLM_SUMMARY_FAILED, "provider unavailable")
@@ -570,7 +571,7 @@ class AnalysisTaskProcessorTest {
         when(workspace.audioFile()).thenReturn(audio);
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
         when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
-        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(transcription);
         when(summaryProvider.summarize(any())).thenThrow(
             new IllegalStateException(sentinel)
@@ -613,7 +614,7 @@ class AnalysisTaskProcessorTest {
         // incremented generation), so the second advance returns 0.
         when(repository.updateProcessingProgress(eq(101L), eq("EXTRACTING_AUDIO"), eq(35), eq(1), any(LocalDateTime.class)))
             .thenReturn(1);
-        when(repository.updateProcessingProgress(eq(101L), eq("TRANSCRIBING"), eq(70), eq(1), any(LocalDateTime.class)))
+        when(repository.updateProcessingProgress(eq(101L), eq("TRANSCRIBING"), eq(35), eq(1), any(LocalDateTime.class)))
             .thenReturn(0);
         when(videoRepository.selectById(7L)).thenReturn(video);
         when(workspaceFactory.create(101L)).thenReturn(workspace);
@@ -621,7 +622,7 @@ class AnalysisTaskProcessorTest {
         when(workspace.audioFile()).thenReturn(audio);
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
         when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
-        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(transcription);
 
         processor.process(new AnalysisMessage(101L, 7L));
@@ -682,7 +683,7 @@ class AnalysisTaskProcessorTest {
         when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
         when(mediaProcessor.probeDurationSeconds(source)).thenReturn(OptionalInt.of(durationSeconds));
         when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
-        when(asrProvider.transcribe(eq(new AudioSource(audio, durationSeconds)), any(AnalysisTelemetryContext.class)))
+        when(asrProvider.transcribe(eq(new AudioSource(audio, durationSeconds)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
             .thenReturn(result());
         when(summaryProvider.summarize(any())).thenReturn(summaryResult());
         when(summaryService.taskHasPersistedSummary(101L)).thenReturn(false);
@@ -691,8 +692,99 @@ class AnalysisTaskProcessorTest {
 
         verify(mediaProcessor).extractAudio(source, audio);
         verify(mediaProcessor).probeDurationSeconds(source);
-        verify(asrProvider).transcribe(eq(new AudioSource(audio, durationSeconds)), any(AnalysisTelemetryContext.class));
+        verify(asrProvider).transcribe(eq(new AudioSource(audio, durationSeconds)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class));
         verify(repository).markSuccess(eq(101L), eq(1), any(LocalDateTime.class));
+    }
+
+    @Test
+    void shouldPublishChunkLevelTranscribingProgressAndMessages() {
+        AnalysisTaskEntity task = taskWithStatus("PENDING");
+        AnalysisTaskEntity claimed = claimedTask(task);
+        VideoEntity video = video();
+        Path source = Path.of("target", "test-media", "chunked.mp4").toAbsolutePath();
+        Path audio = source.resolveSibling("chunked.wav");
+        TranscriptionResult transcription = result();
+
+        when(repository.selectById(101L)).thenReturn(task, claimed);
+        when(repository.claimPending(eq(101L), eq("PREPARING"), eq(10), any(LocalDateTime.class)))
+            .thenReturn(1);
+        when(repository.updateProcessingProgress(eq(101L), anyString(), anyInt(), eq(1), any(LocalDateTime.class)))
+            .thenReturn(1);
+        when(repository.markSuccess(eq(101L), eq(1), any(LocalDateTime.class))).thenReturn(1);
+        when(videoRepository.selectById(7L)).thenReturn(video);
+        when(workspaceFactory.create(101L)).thenReturn(workspace);
+        when(workspace.videoFile()).thenReturn(source);
+        when(workspace.audioFile()).thenReturn(audio);
+        when(mediaProcessor.probeDurationSeconds(source)).thenReturn(OptionalInt.of(4));
+        when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
+        when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
+        when(summaryService.taskHasPersistedSummary(101L)).thenReturn(false);
+        when(summaryProvider.summarize(any())).thenReturn(summaryResult());
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
+            .thenAnswer(invocation -> {
+                AsrProgressListener listener = invocation.getArgument(2);
+                listener.onChunkCompleted(1, 4);
+                listener.onChunkCompleted(2, 4);
+                listener.onChunkCompleted(3, 4);
+                listener.onChunkCompleted(4, 4);
+                return transcription;
+            });
+
+        processor.process(new AnalysisMessage(101L, 7L));
+
+        ArgumentCaptor<AnalysisProgressSnapshot> progressCaptor =
+            ArgumentCaptor.forClass(AnalysisProgressSnapshot.class);
+        verify(progressUpdateService, times(12)).update(eq(101L), eq(7L), progressCaptor.capture());
+        List<AnalysisProgressSnapshot> snapshots = progressCaptor.getAllValues();
+        assertThat(snapshots).extracting(AnalysisProgressSnapshot::progress)
+            .containsExactly(10, 35, 35, 44, 54, 64, 74, 75, 85, 95, 97, 99);
+        assertThat(snapshots.subList(3, 7)).extracting(AnalysisProgressSnapshot::message)
+            .containsExactly(
+                "正在生成带时间戳字幕（1/4）",
+                "正在生成带时间戳字幕（2/4）",
+                "正在生成带时间戳字幕（3/4）",
+                "正在生成带时间戳字幕（4/4）"
+            );
+    }
+
+    @Test
+    void shouldAbortAsrSilentlyWhenFencingLostDuringChunkProgressCallback() {
+        AnalysisTaskEntity task = taskWithStatus("PENDING");
+        AnalysisTaskEntity claimed = claimedTask(task);
+        VideoEntity video = video();
+        Path source = Path.of("target", "test-media", "fence-chunk.mp4").toAbsolutePath();
+        Path audio = source.resolveSibling("fence-chunk.wav");
+
+        when(repository.selectById(101L)).thenReturn(task, claimed);
+        when(repository.claimPending(eq(101L), eq("PREPARING"), eq(10), any(LocalDateTime.class)))
+            .thenReturn(1);
+        when(repository.updateProcessingProgress(eq(101L), eq("EXTRACTING_AUDIO"), eq(35), eq(1), any(LocalDateTime.class)))
+            .thenReturn(1);
+        when(repository.updateProcessingProgress(eq(101L), eq("TRANSCRIBING"), eq(35), eq(1), any(LocalDateTime.class)))
+            .thenReturn(1);
+        when(repository.updateProcessingProgress(eq(101L), eq("TRANSCRIBING"), eq(44), eq(1), any(LocalDateTime.class)))
+            .thenReturn(0);
+        when(videoRepository.selectById(7L)).thenReturn(video);
+        when(workspaceFactory.create(101L)).thenReturn(workspace);
+        when(workspace.videoFile()).thenReturn(source);
+        when(workspace.audioFile()).thenReturn(audio);
+        when(mediaProcessor.probeDurationSeconds(source)).thenReturn(OptionalInt.of(4));
+        when(mediaProcessor.extractAudio(source, audio)).thenReturn(new AudioExtractResult(audio, 128L));
+        when(transcriptService.taskHasPersistedSegments(101L)).thenReturn(false);
+        when(asrProvider.transcribe(eq(new AudioSource(audio, 4)), any(AnalysisTelemetryContext.class), any(AsrProgressListener.class)))
+            .thenAnswer(invocation -> {
+                AsrProgressListener listener = invocation.getArgument(2);
+                listener.onChunkCompleted(1, 4);
+                throw new AssertionError("Should have aborted after fencing lost");
+            });
+
+        processor.process(new AnalysisMessage(101L, 7L));
+
+        verify(transcriptService, never()).replaceTaskSegments(any(), any());
+        verify(repository, never()).markSuccess(anyLong(), anyInt(), any());
+        verify(repository, never()).markFailedForGeneration(anyLong(), anyInt(), anyString(), anyString(), any());
+        verify(retryCoordinator, never()).handleRetryableFailure(any(), any(), any(), any());
+        verify(terminalNotifier, never()).failed(anyLong(), anyLong(), anyInt(), anyString(), anyString());
     }
 
     private AnalysisTaskEntity claimedTask(AnalysisTaskEntity original) {

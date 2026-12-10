@@ -45,6 +45,8 @@ import java.util.OptionalInt;
 public class AnalysisTaskProcessor {
 
     private static final Logger log = LoggerFactory.getLogger(AnalysisTaskProcessor.class);
+    private static final int TRANSCRIBING_START_PROGRESS = 35;
+    private static final int TRANSCRIBING_PROGRESS_SPAN = 39;
 
     private final AnalysisTaskRepository analysisTaskRepository;
     private final AnalysisProgressUpdateService progressUpdateService;
@@ -136,7 +138,7 @@ public class AnalysisTaskProcessor {
             return;
         }
 
-        int lastProgress = 0;
+        int[] lastProgress = {0};
         Integer activeGeneration = null;
         try {
             // HIGH #2/#4: the claim is a single conditional UPDATE. For
@@ -171,8 +173,8 @@ public class AnalysisTaskProcessor {
             activeLeases.register(task.getId(), task.getVideoId(), generation);
             activeGeneration = generation;
 
-            lastProgress = 10;
-            publish(task, AnalysisStage.PREPARING, lastProgress);
+            lastProgress[0] = 10;
+            publish(task, AnalysisStage.PREPARING, lastProgress[0]);
 
             VideoEntity video = videoRepository.selectById(task.getVideoId());
             if (video == null) {
@@ -193,30 +195,38 @@ public class AnalysisTaskProcessor {
                     storageService.downloadObject(video.getObjectKey(), workspace.videoFile());
                     Integer effectiveDurationSeconds = probeDurationAndPersistIfMissing(video, workspace.videoFile());
                     validateVideoDuration(task, effectiveDurationSeconds);
-                    lastProgress = advance(task, generation, AnalysisStage.EXTRACTING_AUDIO, 35);
+                    lastProgress[0] = advance(task, generation, AnalysisStage.EXTRACTING_AUDIO, 35);
                     AudioExtractResult audio = mediaProcessor.extractAudio(
                         workspace.videoFile(),
                         workspace.audioFile()
                     );
-                    lastProgress = advance(task, generation, AnalysisStage.TRANSCRIBING, 70);
+                    lastProgress[0] = advance(task, generation, AnalysisStage.TRANSCRIBING, TRANSCRIBING_START_PROGRESS);
                     log.debug("[taskId={}][videoId={}] ASR AudioSource videoDurationSeconds={}",
                         task.getId(), task.getVideoId(), video.getDurationSeconds());
+                    AnalysisTaskEntity activeTask = task;
                     transcription = asrProvider.transcribe(
                         new AudioSource(audio.audioFile(), video.getDurationSeconds()),
-                        telemetryContext
+                        telemetryContext,
+                        (completedChunks, totalChunks) -> {
+                            int chunkProgress = transcribingProgress(completedChunks, totalChunks);
+                            String chunkMessage = transcribingMessage(completedChunks, totalChunks);
+                            lastProgress[0] = advance(
+                                activeTask, generation, AnalysisStage.TRANSCRIBING, chunkProgress, chunkMessage
+                            );
+                        }
                     );
                 }
-                lastProgress = advance(task, generation, AnalysisStage.TRANSCRIPT_SAVED, 75);
+                lastProgress[0] = advance(task, generation, AnalysisStage.TRANSCRIPT_SAVED, 75);
                 transcriptService.replaceTaskSegments(task, transcription);
             }
 
             boolean summaryPersisted = summaryService.taskHasPersistedSummary(task.getId());
             if (summaryPersisted) {
-                lastProgress = advance(task, generation, AnalysisStage.SUMMARY_SAVED, 95);
+                lastProgress[0] = advance(task, generation, AnalysisStage.SUMMARY_SAVED, 95);
                 log.info("[taskId={}][videoId={}][generation={}][stage=SUMMARY_SAVED] resuming from persisted summary",
                     task.getId(), task.getVideoId(), generation);
             } else {
-                lastProgress = advance(task, generation, AnalysisStage.SUMMARIZING, 85);
+                lastProgress[0] = advance(task, generation, AnalysisStage.SUMMARIZING, 85);
                 VideoSummaryRequest summaryRequest = new VideoSummaryRequest(
                     task.getVideoId(),
                     task.getId(),
@@ -224,13 +234,13 @@ public class AnalysisTaskProcessor {
                     telemetryContext
                 );
                 VideoSummaryDraft summary = summaryProvider.summarize(summaryRequest);
-                lastProgress = advance(task, generation, AnalysisStage.SAVING, 95);
+                lastProgress[0] = advance(task, generation, AnalysisStage.SAVING, 95);
                 summaryService.replaceTaskResult(task, summaryRequest, summary);
             }
 
-            lastProgress = advance(task, generation, AnalysisStage.INDEXING, 97);
+            lastProgress[0] = advance(task, generation, AnalysisStage.INDEXING, 97);
             ragIndexService.ensureAnalysisIndex(task, video.getUserId());
-            lastProgress = advance(task, generation, AnalysisStage.INDEX_SAVED, 99);
+            lastProgress[0] = advance(task, generation, AnalysisStage.INDEX_SAVED, 99);
 
             int completed = analysisTaskRepository.markSuccess(task.getId(), generation, LocalDateTime.now());
             if (completed != 1) {
@@ -249,14 +259,14 @@ public class AnalysisTaskProcessor {
         } catch (VideoAgentException exception) {
             handleFailure(
                 task,
-                lastProgress,
+                lastProgress[0],
                 exception.errorCode().name(),
                 exception.getMessage(),
                 exception,
                 exception.retryAfter()
             );
         } catch (RuntimeException exception) {
-            handleFailure(task, lastProgress, "INTERNAL_ANALYSIS_ERROR", "分析任务内部处理失败", exception);
+            handleFailure(task, lastProgress[0], "INTERNAL_ANALYSIS_ERROR", "分析任务内部处理失败", exception);
         } finally {
             if (activeGeneration != null) {
                 activeLeases.unregister(task.getId(), activeGeneration);
@@ -265,6 +275,10 @@ public class AnalysisTaskProcessor {
     }
 
     private int advance(AnalysisTaskEntity task, int generation, AnalysisStage stage, int progress) {
+        return advance(task, generation, stage, progress, stage.message());
+    }
+
+    private int advance(AnalysisTaskEntity task, int generation, AnalysisStage stage, int progress, String message) {
         int updated = analysisTaskRepository.updateProcessingProgress(
             task.getId(),
             stage.name(),
@@ -278,18 +292,38 @@ public class AnalysisTaskProcessor {
                     + " (fencing lost at generation " + generation + ")"
             );
         }
-        publish(task, stage, progress);
+        publish(task, stage, progress, message);
         return progress;
     }
 
     private void publish(AnalysisTaskEntity task, AnalysisStage stage, int progress) {
+        publish(task, stage, progress, stage.message());
+    }
+
+    private void publish(AnalysisTaskEntity task, AnalysisStage stage, int progress, String message) {
         String status = AnalysisStatus.PROCESSING.name();
         progressUpdateService.update(task.getId(), task.getVideoId(), new AnalysisProgressSnapshot(
             status,
             stage.name(),
             progress,
-            stage.message()
+            message
         ));
+    }
+
+    private int transcribingProgress(int completedChunks, int totalChunks) {
+        if (totalChunks <= 0) {
+            return TRANSCRIBING_START_PROGRESS;
+        }
+        int clampedCompleted = Math.min(Math.max(completedChunks, 0), totalChunks);
+        return TRANSCRIBING_START_PROGRESS + (clampedCompleted * TRANSCRIBING_PROGRESS_SPAN) / totalChunks;
+    }
+
+    private String transcribingMessage(int completedChunks, int totalChunks) {
+        if (totalChunks <= 1) {
+            return AnalysisStage.TRANSCRIBING.message();
+        }
+        int clampedCompleted = Math.min(Math.max(completedChunks, 0), totalChunks);
+        return AnalysisStage.TRANSCRIBING.message() + "（" + clampedCompleted + "/" + totalChunks + "）";
     }
 
     private void handleFailure(

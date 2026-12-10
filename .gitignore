@@ -28,3 +28,5 @@ tmp/
 .codex_resume_review/
 /周天赐_Java后端_AI应用开发_简历*.docx
 /start-backend.ps1
+docs/interview/
+/skills-lock.json

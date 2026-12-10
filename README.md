@@ -267,7 +267,7 @@ Dense 和 BM25 都强制过滤 `userId + videoId`。重建同一视频时先严�
 
 | 能力 | Provider | 启用真实服务时的关键配置 |
 | --- | --- | --- |
-| ASR | `mock`、`groq`、`dashscope` | `ASR_PROVIDER`、`ASR_API_KEY`；模型和地址有 Provider 默认值 |
+| ASR | `mock`、`groq`、`dashscope` | `ASR_PROVIDER`、`ASR_API_KEY`；模型和地址有 Provider 默认值。DashScope 长音频默认有界并发分片转写（`ASR_MAX_CONCURRENCY=4`、`ASR_GLOBAL_MAX_CONCURRENCY=8`、`ASR_CHUNK_MAX_RETRIES=1`，设 `ASR_MAX_CONCURRENCY=1` 可回退串行），并在 `TRANSCRIBING` 阶段按分片推送 `35%→74%` SSE 进度 |
 | Summary / QA | `mock`、`openai` | `LLM_PROVIDER=openai`、`LLM_API_KEY`、`LLM_MODEL`；兼容服务另配 `LLM_BASE_URL` |
 | Embedding | `mock`、`openai`、`dashscope` | `EMBEDDING_PROVIDER`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、正确的 `EMBEDDING_DIMENSION` |
 | Agent Planner | `mock`、`llm` | `AGENT_PLANNER_PROVIDER=llm`，并提供完整 LLM 配置 |

@@ -92,5 +92,36 @@ class AsrProviderConfigurationTest {
             .orElseThrow(() -> new AssertionError("ASR properties should bind"));
 
         assertThat(properties.languageHints()).containsExactly("zh", "en", "zh");
+        assertThat(properties.maxConcurrency()).isEqualTo(4);
+        assertThat(properties.globalMaxConcurrency()).isEqualTo(8);
+        assertThat(properties.chunkMaxRetries()).isEqualTo(1);
+    }
+
+    @Test
+    void shouldBindConcurrencyAndChunkRetrySettingsAndRejectInvalidBounds() {
+        AsrProviderProperties custom = Binder.get(new MockEnvironment()
+            .withProperty("videoagent.ai.asr.provider", "dashscope")
+            .withProperty("videoagent.ai.asr.max-concurrency", "3")
+            .withProperty("videoagent.ai.asr.global-max-concurrency", "6")
+            .withProperty("videoagent.ai.asr.chunk-max-retries", "2"))
+            .bind("videoagent.ai.asr", Bindable.of(AsrProviderProperties.class))
+            .orElseThrow(() -> new AssertionError("ASR properties should bind"));
+
+        assertThat(custom.maxConcurrency()).isEqualTo(3);
+        assertThat(custom.globalMaxConcurrency()).isEqualTo(6);
+        assertThat(custom.chunkMaxRetries()).isEqualTo(2);
+
+        assertThatThrownBy(() -> new AsrProviderProperties(
+            "dashscope", "key", null, null, Duration.ofSeconds(10), null, 0, 8, 1
+        )).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AsrProviderProperties(
+            "dashscope", "key", null, null, Duration.ofSeconds(10), null, 5, 4, 1
+        )).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AsrProviderProperties(
+            "dashscope", "key", null, null, Duration.ofSeconds(10), null, 4, 8, -1
+        )).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AsrProviderProperties(
+            "dashscope", "key", null, null, Duration.ofSeconds(10), null, 4, 8, 4
+        )).isInstanceOf(IllegalArgumentException.class);
     }
 }

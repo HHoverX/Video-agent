@@ -17,7 +17,7 @@ import com.videoagent.telemetry.AnalysisTelemetryContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
@@ -28,6 +28,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.SocketTimeoutException;
+import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,7 +36,17 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 public class DashScopeAsrProvider implements AsrProvider {
 
@@ -43,6 +54,8 @@ public class DashScopeAsrProvider implements AsrProvider {
     private static final long TARGET_DATA_URI_CHARS = 8L * 1024 * 1024;
     private static final long MAX_DATA_URI_CHARS = 10L * 1024 * 1024;
     private static final long LOCAL_CHUNK_TOLERANCE_MS = 1_500L;
+    private static final long INITIAL_CHUNK_RETRY_BACKOFF_MS = 500L;
+    private static final long MAX_CHUNK_RETRY_BACKOFF_MS = 10_000L;
     private static final int MAX_FINAL_SENTENCE_DEBUG_LOGS = 20;
 
     private static final Logger log = LoggerFactory.getLogger(DashScopeAsrProvider.class);
@@ -55,6 +68,7 @@ public class DashScopeAsrProvider implements AsrProvider {
     private final PcmWavAudioChunker audioChunker;
     private final long targetDataUriChars;
     private final AiUsageMetrics usageMetrics;
+    private final Semaphore globalConcurrencyLimiter;
 
     public DashScopeAsrProvider(
         AsrProviderProperties properties,
@@ -112,6 +126,7 @@ public class DashScopeAsrProvider implements AsrProvider {
         }
         this.targetDataUriChars = targetDataUriChars;
         this.usageMetrics = usageMetrics == null ? AiUsageMetrics.noop() : usageMetrics;
+        this.globalConcurrencyLimiter = new Semaphore(properties.globalMaxConcurrency());
     }
 
     @Override
@@ -124,27 +139,43 @@ public class DashScopeAsrProvider implements AsrProvider {
         AudioSource audioSource,
         AnalysisTelemetryContext telemetryContext
     ) {
+        return transcribe(audioSource, telemetryContext, AsrProgressListener.NOOP);
+    }
+
+    @Override
+    public TranscriptionResult transcribe(
+        AudioSource audioSource,
+        AnalysisTelemetryContext telemetryContext,
+        AsrProgressListener progressListener
+    ) {
         telemetryContext = telemetryContext == null ? AnalysisTelemetryContext.unavailable() : telemetryContext;
+        AsrProgressListener listener = progressListener == null ? AsrProgressListener.NOOP : progressListener;
         long startedAtNanos = System.nanoTime();
         String outcome = "failure";
-        String errorCategory = "ASR_RESPONSE_INVALID";
+        String errorCategory = "ASR_UNEXPECTED_ERROR";
         Long sourceDurationMs = durationMs(audioSource);
         if (sourceDurationMs != null) {
             usageMetrics.recordInputScale("asr", properties.provider(), properties.model(), "audio",
                 "source_duration_ms", sourceDurationMs);
         }
+        int chunkCount = 0;
         try {
             List<TranscriptSegment> segments;
             try (AudioChunkSet chunkSet = audioChunker.chunk(audioSource, maxWavBytesForTarget())) {
-                segments = chunkSet.chunks().size() == 1
-                    ? transcribeSingleChunk(audioSource, chunkSet, telemetryContext)
-                    : transcribeMultipleChunks(audioSource, chunkSet, telemetryContext);
+                chunkCount = chunkSet.chunks().size();
+                segments = chunkCount == 1
+                    ? transcribeSingleChunk(audioSource, chunkSet, telemetryContext, listener)
+                    : transcribeMultipleChunks(audioSource, chunkSet, telemetryContext, listener);
             }
             logFinalSegments(segments);
             TranscriptionResult result = validator.validate(audioSource, segments);
             outcome = "success";
             errorCategory = "none";
             return result;
+        } catch (ProgressListenerAbortException exception) {
+            outcome = "aborted";
+            errorCategory = "ASR_LISTENER_ABORTED";
+            throw exception.cause();
         } catch (VideoAgentException exception) {
             errorCategory = exception.errorCode().name();
             throw exception;
@@ -182,37 +213,48 @@ public class DashScopeAsrProvider implements AsrProvider {
                 ErrorCode.ASR_RESPONSE_INVALID,
                 "DashScope ASR 返回无效字幕片段"
             );
+        } catch (RuntimeException exception) {
+            errorCategory = "ASR_UNEXPECTED_ERROR";
+            throw exception;
         } finally {
             long durationMs = elapsedMs(startedAtNanos);
             usageMetrics.recordLogicalCall("asr", properties.provider(), properties.model(), "audio",
                 outcome, errorCategory, durationMs);
-            logLogicalCall(telemetryContext, sourceDurationMs, durationMs, outcome, errorCategory);
+            logLogicalCall(telemetryContext, sourceDurationMs, chunkCount, durationMs, outcome, errorCategory);
         }
     }
 
     private List<TranscriptSegment> transcribeSingleChunk(
         AudioSource audioSource,
         AudioChunkSet chunkSet,
-        AnalysisTelemetryContext telemetryContext
+        AnalysisTelemetryContext telemetryContext,
+        AsrProgressListener progressListener
     ) {
         List<TranscriptSegment> segments = new ArrayList<>();
-        DashScopeChunkEvidence evidence = requestChunk(chunkSet.chunks().getFirst(), chunkSet, 1, telemetryContext);
+        DashScopeChunkEvidence evidence = requestChunkWithRetry(
+            chunkSet.chunks().getFirst(), chunkSet, 1, telemetryContext, () -> false
+        );
         for (FinalSentenceCandidate candidate : evidence.candidates()) {
             refineCandidate(candidate, segments, audioSource.videoDurationSeconds());
         }
+        invokeProgressListener(progressListener, 1, 1);
         return segments;
     }
 
     private List<TranscriptSegment> transcribeMultipleChunks(
         AudioSource audioSource,
         AudioChunkSet chunkSet,
-        AnalysisTelemetryContext telemetryContext
+        AnalysisTelemetryContext telemetryContext,
+        AsrProgressListener progressListener
     ) {
-        List<TranscriptEvidenceSegmenter.TimedWord> globalWords = new ArrayList<>();
         List<AudioChunk> chunks = chunkSet.chunks();
-        for (AudioChunk chunk : chunks) {
-            DashScopeChunkEvidence evidence = requestChunk(chunk, chunkSet, chunks.size(), telemetryContext);
-            appendGlobalTimedWords(evidence, chunk, chunkSet, globalWords);
+        DashScopeChunkEvidence[] ordered = properties.maxConcurrency() == 1
+            ? requestChunksSequentially(chunks, chunkSet, telemetryContext, progressListener)
+            : requestChunksConcurrently(chunks, chunkSet, telemetryContext, progressListener);
+
+        List<TranscriptEvidenceSegmenter.TimedWord> globalWords = new ArrayList<>();
+        for (int index = 0; index < chunks.size(); index++) {
+            appendGlobalTimedWords(ordered[index], chunks.get(index), chunkSet, globalWords);
         }
         validateGlobalTimeline(globalWords);
         TranscriptEvidenceSegmenter.RefinementResult refinement = evidenceSegmenter.refineWithDiagnostics(
@@ -232,12 +274,252 @@ public class DashScopeAsrProvider implements AsrProvider {
         return refinement.segments();
     }
 
+    private DashScopeChunkEvidence[] requestChunksSequentially(
+        List<AudioChunk> chunks,
+        AudioChunkSet chunkSet,
+        AnalysisTelemetryContext telemetryContext,
+        AsrProgressListener progressListener
+    ) {
+        DashScopeChunkEvidence[] ordered = new DashScopeChunkEvidence[chunks.size()];
+        for (int index = 0; index < chunks.size(); index++) {
+            AudioChunk chunk = chunks.get(index);
+            DashScopeChunkEvidence evidence = requestChunkWithRetry(
+                chunk, chunkSet, chunks.size(), telemetryContext, () -> false
+            );
+            validateLocalChunkEvidence(evidence, chunk, chunkSet);
+            ordered[index] = evidence;
+            invokeProgressListener(progressListener, index + 1, chunks.size());
+        }
+        return ordered;
+    }
+
+    private DashScopeChunkEvidence[] requestChunksConcurrently(
+        List<AudioChunk> chunks,
+        AudioChunkSet chunkSet,
+        AnalysisTelemetryContext telemetryContext,
+        AsrProgressListener progressListener
+    ) {
+        int totalChunks = chunks.size();
+        DashScopeChunkEvidence[] ordered = new DashScopeChunkEvidence[totalChunks];
+        Semaphore taskLimiter = new Semaphore(properties.maxConcurrency());
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        List<Future<ChunkOutcome>> futures = new ArrayList<>(totalChunks);
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            CompletionService<ChunkOutcome> completionService = new ExecutorCompletionService<>(executor);
+            for (int index = 0; index < totalChunks; index++) {
+                final int chunkSlot = index;
+                final AudioChunk chunk = chunks.get(index);
+                futures.add(completionService.submit(() -> executeChunkWithPermits(
+                    chunkSlot, chunk, chunkSet, totalChunks, telemetryContext, taskLimiter, cancelled::get
+                )));
+            }
+
+            try {
+                for (int completed = 0; completed < totalChunks; completed++) {
+                    Future<ChunkOutcome> done = completionService.take();
+                    ChunkOutcome outcome = unwrapOutcome(done);
+                    ordered[outcome.slot()] = outcome.evidence();
+                    invokeProgressListener(progressListener, completed + 1, totalChunks);
+                }
+                return ordered;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                cancelRemaining(futures, cancelled);
+                throw new VideoAgentException(ErrorCode.ASR_REQUEST_FAILED, "DashScope ASR 并发转写被中断");
+            } catch (RuntimeException failure) {
+                cancelRemaining(futures, cancelled);
+                throw failure;
+            }
+        }
+    }
+
+    private ChunkOutcome executeChunkWithPermits(
+        int chunkSlot,
+        AudioChunk chunk,
+        AudioChunkSet chunkSet,
+        int totalChunks,
+        AnalysisTelemetryContext telemetryContext,
+        Semaphore taskLimiter,
+        BooleanSupplier isCancelled
+    ) throws InterruptedException {
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            throw new ChunkCancelledException();
+        }
+        taskLimiter.acquire();
+        try {
+            if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new ChunkCancelledException();
+            }
+            DashScopeChunkEvidence evidence = requestChunkWithRetry(
+                chunk, chunkSet, totalChunks, telemetryContext, isCancelled
+            );
+            if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new ChunkCancelledException();
+            }
+            validateLocalChunkEvidence(evidence, chunk, chunkSet);
+            return new ChunkOutcome(chunkSlot, evidence);
+        } finally {
+            taskLimiter.release();
+        }
+    }
+
+    private DashScopeChunkEvidence requestChunkWithRetry(
+        AudioChunk chunk,
+        AudioChunkSet chunkSet,
+        int chunkCount,
+        AnalysisTelemetryContext telemetryContext,
+        BooleanSupplier isCancelled
+    ) {
+        int maxRetries = properties.chunkMaxRetries();
+        for (int attempt = 0; ; attempt++) {
+            if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new ChunkCancelledException();
+            }
+            try {
+                return withGlobalPermit(
+                    () -> requestChunk(chunk, chunkSet, chunkCount, telemetryContext, isCancelled),
+                    isCancelled
+                );
+            } catch (ChunkCancelledException cancelled) {
+                throw cancelled;
+            } catch (RuntimeException failure) {
+                if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                    throw new ChunkCancelledException(failure);
+                }
+                if (attempt >= maxRetries || !isRetryableChunkFailure(failure)) {
+                    throw failure;
+                }
+                long backoffMs = chunkRetryBackoffMs(failure, attempt);
+                log.warn("[taskId={}][videoId={}][chunkIndex={}][attempt={}/{}] transient ASR chunk failure ({}); retrying after {}ms",
+                    telemetryContext.taskId(), telemetryContext.videoId(), chunk.index(),
+                    attempt + 1, maxRetries, requestErrorCategory(failure), backoffMs);
+                sleepForChunkRetry(backoffMs, isCancelled);
+            }
+        }
+    }
+
+    private boolean isRetryableChunkFailure(RuntimeException failure) {
+        if (failure instanceof ChunkCancelledException) {
+            return false;
+        }
+        if (failure instanceof VideoAgentException exception) {
+            return exception.errorCode() == ErrorCode.ASR_REQUEST_FAILED
+                || exception.errorCode() == ErrorCode.ASR_TIMEOUT;
+        }
+        if (failure instanceof RestClientResponseException responseException) {
+            int status = responseException.getStatusCode().value();
+            return status == 408 || status == 429 || status >= 500;
+        }
+        if (failure instanceof ResourceAccessException) {
+            return true;
+        }
+        if (failure instanceof RestClientException restException) {
+            return isTimeout(restException);
+        }
+        return false;
+    }
+
+    private long chunkRetryBackoffMs(RuntimeException failure, int attempt) {
+        if (failure instanceof VideoAgentException exception && exception.retryAfter() != null) {
+            return Math.min(Math.max(0L, exception.retryAfter().toMillis()), MAX_CHUNK_RETRY_BACKOFF_MS);
+        }
+        long exponential = INITIAL_CHUNK_RETRY_BACKOFF_MS << Math.min(attempt, 4);
+        return Math.min(exponential, MAX_CHUNK_RETRY_BACKOFF_MS);
+    }
+
+    private void sleepForChunkRetry(long backoffMs, BooleanSupplier isCancelled) {
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            throw new ChunkCancelledException();
+        }
+        if (backoffMs <= 0L) {
+            return;
+        }
+        try {
+            Thread.sleep(backoffMs);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            if (isCancelled.getAsBoolean()) {
+                throw new ChunkCancelledException(interrupted);
+            }
+            throw new VideoAgentException(ErrorCode.ASR_REQUEST_FAILED, "DashScope ASR 分片重试被中断");
+        }
+    }
+
+    private DashScopeChunkEvidence withGlobalPermit(
+        Supplier<DashScopeChunkEvidence> action,
+        BooleanSupplier isCancelled
+    ) {
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            throw new ChunkCancelledException();
+        }
+        try {
+            globalConcurrencyLimiter.acquire();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            if (isCancelled.getAsBoolean()) {
+                throw new ChunkCancelledException(interrupted);
+            }
+            throw new VideoAgentException(ErrorCode.ASR_REQUEST_FAILED, "DashScope ASR 转写被中断");
+        }
+        try {
+            if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new ChunkCancelledException();
+            }
+            return action.get();
+        } finally {
+            globalConcurrencyLimiter.release();
+        }
+    }
+
+    private ChunkOutcome unwrapOutcome(Future<ChunkOutcome> future) throws InterruptedException {
+        try {
+            return future.get();
+        } catch (ExecutionException exception) {
+            Throwable cause = exception.getCause();
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw new VideoAgentException(ErrorCode.ASR_REQUEST_FAILED, "DashScope ASR 分片转写失败");
+        }
+    }
+
+    private void cancelRemaining(List<Future<ChunkOutcome>> futures, AtomicBoolean cancelled) {
+        cancelled.set(true);
+        for (Future<ChunkOutcome> future : futures) {
+            future.cancel(true);
+        }
+    }
+
+    private void invokeProgressListener(AsrProgressListener listener, int completedChunks, int totalChunks) {
+        try {
+            listener.onChunkCompleted(completedChunks, totalChunks);
+        } catch (RuntimeException exception) {
+            throw new ProgressListenerAbortException(exception);
+        }
+    }
+
+    private void validateLocalChunkEvidence(
+        DashScopeChunkEvidence evidence,
+        AudioChunk chunk,
+        AudioChunkSet chunkSet
+    ) {
+        appendGlobalTimedWords(evidence, chunk, chunkSet, new ArrayList<>());
+    }
+
     private DashScopeChunkEvidence requestChunk(
         AudioChunk chunk,
         AudioChunkSet chunkSet,
         int chunkCount,
-        AnalysisTelemetryContext telemetryContext
+        AnalysisTelemetryContext telemetryContext,
+        BooleanSupplier isCancelled
     ) {
+        if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+            throw new ChunkCancelledException();
+        }
         String audioDataUri = wavDataUri(chunk.file());
         long chunkDurationMs = durationMs(chunk.frameCount(), chunkSet.frameRate());
         long inputBytes = fileSize(chunk.file());
@@ -284,6 +566,11 @@ public class DashScopeAsrProvider implements AsrProvider {
             errorCategory = "none";
             return new DashScopeChunkEvidence(candidates);
         } catch (RuntimeException exception) {
+            if (isCancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                outcome = "cancelled";
+                errorCategory = "ASR_CANCELLED";
+                throw new ChunkCancelledException(exception);
+            }
             errorCategory = requestErrorCategory(exception);
             throw exception;
         } finally {
@@ -814,13 +1101,14 @@ public class DashScopeAsrProvider implements AsrProvider {
     private void logLogicalCall(
         AnalysisTelemetryContext context,
         Long sourceDurationMs,
+        int chunkCount,
         long durationMs,
         String outcome,
         String errorCategory
     ) {
-        log.info("event=ai.logical_call scope=analysis stage=asr provider={} model={} taskId={} videoId={} generation={} retryCount={} sourceDurationMs={} durationMs={} outcome={} errorCategory={}",
+        log.info("event=ai.logical_call scope=analysis stage=asr provider={} model={} taskId={} videoId={} generation={} retryCount={} sourceDurationMs={} chunkCount={} concurrency={} durationMs={} outcome={} errorCategory={}",
             properties.provider(), properties.model(), context.taskId(), context.videoId(), context.generation(),
-            context.retryCount(), sourceDurationMs, durationMs, outcome, errorCategory);
+            context.retryCount(), sourceDurationMs, chunkCount, properties.maxConcurrency(), durationMs, outcome, errorCategory);
     }
 
     private void logProviderRequest(
@@ -841,13 +1129,42 @@ public class DashScopeAsrProvider implements AsrProvider {
             durationMs, outcome, httpStatus < 0 ? null : httpStatus, errorCategory);
     }
 
-    private static RestClient restClient(AsrProviderProperties properties) {
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(properties.timeout());
+    static RestClient restClient(AsrProviderProperties properties) {
+        HttpClient httpClient = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(properties.timeout())
+            .build();
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
         requestFactory.setReadTimeout(properties.timeout());
         return RestClient.builder()
             .requestFactory(requestFactory)
             .build();
+    }
+
+    private record ChunkOutcome(int slot, DashScopeChunkEvidence evidence) {
+    }
+
+    private static final class ChunkCancelledException extends RuntimeException {
+        private ChunkCancelledException() {
+            super("DashScope ASR chunk cancelled");
+        }
+
+        private ChunkCancelledException(Throwable cause) {
+            super("DashScope ASR chunk cancelled", cause);
+        }
+    }
+
+    private static final class ProgressListenerAbortException extends RuntimeException {
+        private final RuntimeException listenerCause;
+
+        private ProgressListenerAbortException(RuntimeException listenerCause) {
+            super(listenerCause);
+            this.listenerCause = listenerCause;
+        }
+
+        private RuntimeException cause() {
+            return listenerCause;
+        }
     }
 
     private record DashScopeRequest(

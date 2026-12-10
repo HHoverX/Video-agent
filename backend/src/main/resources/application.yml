@@ -143,6 +143,9 @@ videoagent:
       base-url: ${ASR_BASE_URL:}
       timeout: ${ASR_TIMEOUT:60s}
       language-hints: ${ASR_LANGUAGE_HINTS:}
+      max-concurrency: ${ASR_MAX_CONCURRENCY:4}
+      global-max-concurrency: ${ASR_GLOBAL_MAX_CONCURRENCY:8}
+      chunk-max-retries: ${ASR_CHUNK_MAX_RETRIES:1}
     llm:
       provider: ${LLM_PROVIDER:mock}
       api-key: ${LLM_API_KEY:}

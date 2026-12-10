@@ -34,6 +34,13 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -561,7 +568,7 @@ class DashScopeAsrProviderTest {
         AiUsageMetrics usageMetrics
     ) {
         return new DashScopeAsrProvider(
-            properties(timeout, "http://127.0.0.1:" + server.getAddress().getPort(), List.of()),
+            serialProperties(timeout, "http://127.0.0.1:" + server.getAddress().getPort()),
             new AsrResultValidator(),
             RestClient.builder().build(),
             objectMapper,
@@ -569,6 +576,447 @@ class DashScopeAsrProviderTest {
             planningTargetChars,
             usageMetrics
         );
+    }
+
+    private DashScopeAsrProvider provider(
+        AsrProviderProperties properties,
+        long planningTargetChars
+    ) {
+        return provider(properties, planningTargetChars, AiUsageMetrics.noop());
+    }
+
+    private DashScopeAsrProvider provider(
+        AsrProviderProperties properties,
+        long planningTargetChars,
+        AiUsageMetrics usageMetrics
+    ) {
+        return new DashScopeAsrProvider(
+            properties,
+            new AsrResultValidator(),
+            DashScopeAsrProvider.restClient(properties),
+            objectMapper,
+            new com.videoagent.media.PcmWavAudioChunker(),
+            planningTargetChars,
+            usageMetrics
+        );
+    }
+
+    private AsrProviderProperties serialProperties(Duration timeout, String baseUrl) {
+        return new AsrProviderProperties(
+            "dashscope",
+            TEST_CREDENTIAL,
+            "fun-asr-flash-2026-06-15",
+            baseUrl,
+            timeout,
+            List.of(),
+            1,
+            1,
+            0
+        );
+    }
+
+    private AsrProviderProperties concurrentProperties(
+        Duration timeout,
+        int maxConcurrency,
+        int globalMaxConcurrency,
+        int chunkMaxRetries
+    ) {
+        return new AsrProviderProperties(
+            "dashscope",
+            TEST_CREDENTIAL,
+            "fun-asr-flash-2026-06-15",
+            "http://127.0.0.1:" + server.getAddress().getPort(),
+            timeout,
+            List.of(),
+            maxConcurrency,
+            globalMaxConcurrency,
+            chunkMaxRetries
+        );
+    }
+
+    @Test
+    void shouldTranscribeChunksConcurrentlyWithinBoundsAndMergeInChunkOrderEvenWhenOutOfOrder() throws Exception {
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger maxInFlight = new AtomicInteger();
+        CountDownLatch twoConcurrent = new CountDownLatch(2);
+        startConcurrentServer(8, exchange -> {
+            int active = inFlight.incrementAndGet();
+            maxInFlight.accumulateAndGet(active, Math::max);
+            twoConcurrent.countDown();
+            try {
+                int marker = readMarkerByte(exchange);
+                twoConcurrent.await(200, TimeUnit.MILLISECONDS);
+                if (marker == 1) {
+                    Thread.sleep(100);
+                } else if (marker == 2) {
+                    Thread.sleep(10);
+                }
+                String label = "c" + marker;
+                respond(exchange, 200, "text/event-stream",
+                    finalEvent(1, 0, 800, label, words(label, 0, 800)));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                respond(exchange, 500, "application/json", "{}");
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        });
+        Path audio = createTaggedWav("concurrent-order.wav", 4);
+        DashScopeAsrProvider concurrent = provider(concurrentProperties(Duration.ofSeconds(5), 2, 4, 0), 44_000L);
+
+        TranscriptionResult result = concurrent.transcribe(
+            new AudioSource(audio, 49),
+            new AnalysisTelemetryContext(201L, 8L, 1, 0)
+        );
+
+        assertThat(maxInFlight.get()).isEqualTo(2);
+        String combinedText = result.segments().stream().map(TranscriptSegment::text)
+            .reduce("", String::concat);
+        assertThat(combinedText).isEqualTo("c1c2c3c4");
+        assertMonotonic(result.segments());
+        assertNoGeneratedChunkDirectory();
+    }
+
+    @Test
+    void shouldEnforceGlobalConcurrencyCapAcrossConcurrentTasks() throws Exception {
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger maxInFlight = new AtomicInteger();
+        CountDownLatch reachedCap = new CountDownLatch(3);
+        startConcurrentServer(12, exchange -> {
+            int active = inFlight.incrementAndGet();
+            maxInFlight.accumulateAndGet(active, Math::max);
+            reachedCap.countDown();
+            try {
+                reachedCap.await(250, TimeUnit.MILLISECONDS);
+                Thread.sleep(60);
+                int marker = readMarkerByte(exchange);
+                String label = "g" + marker;
+                respond(exchange, 200, "text/event-stream",
+                    finalEvent(1, 0, 800, label, words(label, 0, 800)));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                respond(exchange, 500, "application/json", "{}");
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        });
+        Path audioA = createTaggedWav("global-cap-a.wav", 3);
+        Path audioB = createTaggedWav("global-cap-b.wav", 3);
+        DashScopeAsrProvider sharedProvider = provider(concurrentProperties(Duration.ofSeconds(5), 2, 3, 0), 44_000L);
+
+        try (ExecutorService callers = Executors.newFixedThreadPool(2)) {
+            Future<TranscriptionResult> first = callers.submit(() ->
+                sharedProvider.transcribe(new AudioSource(audioA, 49), new AnalysisTelemetryContext(301L, 9L, 1, 0)));
+            Future<TranscriptionResult> second = callers.submit(() ->
+                sharedProvider.transcribe(new AudioSource(audioB, 49), new AnalysisTelemetryContext(302L, 10L, 1, 0)));
+            assertThat(first.get(5, TimeUnit.SECONDS).segments()).isNotEmpty();
+            assertThat(second.get(5, TimeUnit.SECONDS).segments()).isNotEmpty();
+        }
+
+        assertThat(maxInFlight.get()).isEqualTo(3);
+    }
+
+    @Test
+    void shouldRetryTransientChunkFailureOnceAndNotRetryNonRetryableRejection() throws Exception {
+        AtomicInteger totalRequests = new AtomicInteger();
+        AtomicInteger chunk2Attempts = new AtomicInteger();
+        startConcurrentServer(8, exchange -> {
+            totalRequests.incrementAndGet();
+            int marker = readMarkerByte(exchange);
+            if (marker == 2 && chunk2Attempts.getAndIncrement() == 0) {
+                exchange.getResponseHeaders().set("Retry-After", "0");
+                respond(exchange, 429, "application/json", "{\"message\":\"rate limited\"}");
+                return;
+            }
+            String label = "r" + marker;
+            respond(exchange, 200, "text/event-stream",
+                finalEvent(1, 0, 800, label, words(label, 0, 800)));
+        });
+        Path audio = createTaggedWav("retry-transient.wav", 3);
+        DashScopeAsrProvider retryingProvider = provider(
+            concurrentProperties(Duration.ofSeconds(5), 2, 4, 1), 44_000L
+        );
+
+        TranscriptionResult result = retryingProvider.transcribe(
+            new AudioSource(audio, 49),
+            new AnalysisTelemetryContext(401L, 11L, 1, 0)
+        );
+
+        assertThat(chunk2Attempts.get()).isEqualTo(2);
+        assertThat(totalRequests.get()).isEqualTo(4);
+        assertThat(result.segments().stream().map(TranscriptSegment::text).reduce("", String::concat))
+            .isEqualTo("r1r2r3");
+
+        stopServer();
+        AtomicInteger rejectedAttempts = new AtomicInteger();
+        startConcurrentServer(4, exchange -> {
+            int marker = readMarkerByte(exchange);
+            if (marker == 1) {
+                rejectedAttempts.incrementAndGet();
+                respond(exchange, 401, "application/json", "{\"message\":\"unauthorized\"}");
+                return;
+            }
+            String label = "u" + marker;
+            respond(exchange, 200, "text/event-stream",
+                finalEvent(1, 0, 800, label, words(label, 0, 800)));
+        });
+        DashScopeAsrProvider nonRetryableProvider = provider(
+            concurrentProperties(Duration.ofSeconds(5), 1, 2, 2), 44_000L
+        );
+
+        assertThatThrownBy(() -> nonRetryableProvider.transcribe(
+            new AudioSource(createTaggedWav("non-retryable.wav", 2), 49),
+            new AnalysisTelemetryContext(402L, 11L, 1, 0)
+        )).isInstanceOfSatisfying(VideoAgentException.class, exception ->
+            assertThat(exception.errorCode()).isEqualTo(ErrorCode.ASR_PROVIDER_REJECTED)
+        );
+        assertThat(rejectedAttempts.get()).isEqualTo(1);
+    }
+
+    @Test
+    void shouldRunSequentiallyWhenMaxConcurrencyIsOne() throws Exception {
+        AtomicInteger inFlight = new AtomicInteger();
+        AtomicInteger maxInFlight = new AtomicInteger();
+        startConcurrentServer(4, exchange -> {
+            int active = inFlight.incrementAndGet();
+            maxInFlight.accumulateAndGet(active, Math::max);
+            try {
+                int marker = readMarkerByte(exchange);
+                Thread.sleep(30);
+                String label = "s" + marker;
+                respond(exchange, 200, "text/event-stream",
+                    finalEvent(1, 0, 800, label, words(label, 0, 800)));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                respond(exchange, 500, "application/json", "{}");
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        });
+        Path audio = createTaggedWav("sequential-cap.wav", 3);
+        DashScopeAsrProvider sequential = provider(concurrentProperties(Duration.ofSeconds(5), 1, 4, 0), 44_000L);
+
+        TranscriptionResult result = sequential.transcribe(
+            new AudioSource(audio, 49),
+            new AnalysisTelemetryContext(202L, 8L, 1, 0)
+        );
+
+        assertThat(maxInFlight.get()).isEqualTo(1);
+        assertThat(result.segments().stream().map(TranscriptSegment::text).reduce("", String::concat))
+            .isEqualTo("s1s2s3");
+        assertMonotonic(result.segments());
+        assertNoGeneratedChunkDirectory();
+    }
+
+    @Test
+    void shouldExhaustChunkRetriesAndPropagateRetryableFailure() throws Exception {
+        AtomicInteger chunk2Attempts = new AtomicInteger();
+        startConcurrentServer(4, exchange -> {
+            int marker = readMarkerByte(exchange);
+            if (marker == 2) {
+                chunk2Attempts.incrementAndGet();
+                exchange.getResponseHeaders().set("Retry-After", "0");
+                respond(exchange, 503, "application/json", "{\"message\":\"unavailable\"}");
+                return;
+            }
+            String label = "e" + marker;
+            respond(exchange, 200, "text/event-stream",
+                finalEvent(1, 0, 800, label, words(label, 0, 800)));
+        });
+        Path audio = createTaggedWav("retry-exhausted.wav", 2);
+        DashScopeAsrProvider retryingProvider = provider(
+            concurrentProperties(Duration.ofSeconds(5), 1, 2, 1), 44_000L
+        );
+
+        assertThatThrownBy(() -> retryingProvider.transcribe(
+            new AudioSource(audio, 49),
+            new AnalysisTelemetryContext(4021L, 11L, 1, 0)
+        )).isInstanceOfSatisfying(VideoAgentException.class, exception ->
+            assertThat(exception.errorCode()).isEqualTo(ErrorCode.ASR_REQUEST_FAILED)
+        );
+        assertThat(chunk2Attempts.get()).isEqualTo(2);
+        assertNoGeneratedChunkDirectory();
+    }
+
+    @Test
+    void shouldFailFastAndCancelQueuedChunksWithoutRetryingCancelledInFlightRequests() throws Exception {
+        AtomicInteger totalRequests = new AtomicInteger();
+        ConcurrentHashMap<Integer, AtomicInteger> perChunkRequests = new ConcurrentHashMap<>();
+        CountDownLatch slowChunkStarted = new CountDownLatch(1);
+        startConcurrentServer(8, exchange -> {
+            totalRequests.incrementAndGet();
+            int marker = readMarkerByte(exchange);
+            perChunkRequests.computeIfAbsent(marker, ignored -> new AtomicInteger()).incrementAndGet();
+            if (marker == 1) {
+                try {
+                    slowChunkStarted.await(500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                respond(exchange, 401, "application/json", "{\"message\":\"unauthorized\"}");
+                return;
+            }
+            slowChunkStarted.countDown();
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            String label = "f" + marker;
+            try {
+                respond(exchange, 200, "text/event-stream",
+                    finalEvent(1, 0, 800, label, words(label, 0, 800)));
+            } catch (IOException ignored) {
+                // Client cancelled the in-flight HTTP/1.1 connection as expected.
+            }
+        });
+        Path audio = createTaggedWav("fail-fast.wav", 6);
+        SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+        DashScopeAsrProvider failFastProvider = provider(
+            concurrentProperties(Duration.ofSeconds(5), 2, 4, 1), 44_000L, new AiUsageMetrics(meterRegistry)
+        );
+
+        assertThatThrownBy(() -> failFastProvider.transcribe(
+            new AudioSource(audio, 49),
+            new AnalysisTelemetryContext(403L, 12L, 1, 0)
+        )).isInstanceOfSatisfying(VideoAgentException.class, exception ->
+            assertThat(exception.errorCode()).isEqualTo(ErrorCode.ASR_PROVIDER_REJECTED)
+        );
+        assertThat(slowChunkStarted.getCount()).isZero();
+        assertThat(perChunkRequests.values()).allSatisfy(count -> assertThat(count.get()).isEqualTo(1));
+        assertThat(totalRequests.get()).isLessThan(6);
+        assertThat(meterRegistry.find("videoagent.ai.provider.requests")
+            .tag("stage", "asr")
+            .tag("error_category", "ASR_REQUEST_FAILED")
+            .counter()).isNull();
+        assertNoGeneratedChunkDirectory();
+    }
+
+    @Test
+    void shouldReportMonotonicChunkProgressAndAbortRemainingChunksWhenListenerFails() throws Exception {
+        startConcurrentServer(8, exchange -> {
+            int marker = readMarkerByte(exchange);
+            try {
+                Thread.sleep(marker == 1 ? 60 : 10);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            String label = "p" + marker;
+            respond(exchange, 200, "text/event-stream",
+                finalEvent(1, 0, 800, label, words(label, 0, 800)));
+        });
+        Path audio = createTaggedWav("progress-monotonic.wav", 4);
+        DashScopeAsrProvider progressProvider = provider(
+            concurrentProperties(Duration.ofSeconds(5), 2, 4, 0), 44_000L
+        );
+        List<String> progressEvents = new CopyOnWriteArrayList<>();
+
+        progressProvider.transcribe(
+            new AudioSource(audio, 49),
+            new AnalysisTelemetryContext(404L, 13L, 1, 0),
+            (completed, total) -> progressEvents.add(completed + "/" + total)
+        );
+
+        assertThat(progressEvents).containsExactly("1/4", "2/4", "3/4", "4/4");
+
+        stopServer();
+        AtomicInteger abortRequests = new AtomicInteger();
+        ConcurrentHashMap<Integer, AtomicInteger> perChunkAbortRequests = new ConcurrentHashMap<>();
+        CountDownLatch slowAbortStarted = new CountDownLatch(1);
+        startConcurrentServer(8, exchange -> {
+            abortRequests.incrementAndGet();
+            int marker = readMarkerByte(exchange);
+            perChunkAbortRequests.computeIfAbsent(marker, ignored -> new AtomicInteger()).incrementAndGet();
+            if (marker == 1) {
+                try {
+                    slowAbortStarted.await(500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                respond(exchange, 200, "text/event-stream",
+                    finalEvent(1, 0, 800, "a1", words("a1", 0, 800)));
+                return;
+            }
+            slowAbortStarted.countDown();
+            try {
+                Thread.sleep(600);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            String label = "a" + marker;
+            try {
+                respond(exchange, 200, "text/event-stream",
+                    finalEvent(1, 0, 800, label, words(label, 0, 800)));
+            } catch (IOException ignored) {
+                // Client cancelled the in-flight HTTP/1.1 connection as expected.
+            }
+        });
+        SimpleMeterRegistry abortRegistry = new SimpleMeterRegistry();
+        DashScopeAsrProvider abortingProvider = provider(
+            concurrentProperties(Duration.ofSeconds(5), 2, 4, 1), 44_000L, new AiUsageMetrics(abortRegistry)
+        );
+        RuntimeException fencingLost = new IllegalStateException("fencing lost");
+
+        assertThatThrownBy(() -> abortingProvider.transcribe(
+            new AudioSource(createTaggedWav("progress-abort.wav", 6), 49),
+            new AnalysisTelemetryContext(405L, 13L, 1, 0),
+            (completed, total) -> {
+                if (completed == 1) {
+                    throw fencingLost;
+                }
+            }
+        )).isSameAs(fencingLost);
+        assertThat(slowAbortStarted.getCount()).isZero();
+        assertThat(perChunkAbortRequests.values()).allSatisfy(count -> assertThat(count.get()).isEqualTo(1));
+        assertThat(abortRequests.get()).isLessThan(6);
+        assertThat(abortRegistry.get("videoagent.ai.logical.calls")
+            .tag("stage", "asr")
+            .tag("outcome", "aborted")
+            .tag("error_category", "ASR_LISTENER_ABORTED")
+            .counter().count()).isEqualTo(1.0d);
+        assertThat(abortRegistry.find("videoagent.ai.logical.calls")
+            .tag("stage", "asr")
+            .tag("error_category", "ASR_RESPONSE_INVALID")
+            .counter()).isNull();
+        assertThat(abortRegistry.find("videoagent.ai.provider.requests")
+            .tag("stage", "asr")
+            .tag("error_category", "ASR_REQUEST_FAILED")
+            .counter()).isNull();
+        assertNoGeneratedChunkDirectory();
+    }
+
+    private void startConcurrentServer(int threads, ExchangeHandler handler) throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.setExecutor(Executors.newFixedThreadPool(threads));
+        server.createContext(GENERATION_PATH, exchange -> handler.handle(exchange));
+        server.start();
+    }
+
+    private int readMarkerByte(HttpExchange exchange) throws IOException {
+        String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        String dataUri = objectMapper.readTree(body).path("input").path("messages").get(0)
+            .path("content").get(0).path("input_audio").path("data").asText();
+        byte[] wav = Base64.getDecoder().decode(dataUri.substring(dataUri.indexOf(',') + 1));
+        return wav[44] & 0xFF;
+    }
+
+    private Path createTaggedWav(String filename, int seconds) throws Exception {
+        int sampleRate = 16_000;
+        int bytesPerSecond = sampleRate * 2;
+        byte[] pcm = new byte[bytesPerSecond * seconds];
+        for (int second = 0; second < seconds; second++) {
+            Arrays.fill(pcm, second * bytesPerSecond, (second + 1) * bytesPerSecond, (byte) (second + 1));
+        }
+        AudioFormat format = new AudioFormat(sampleRate, 16, 1, true, false);
+        Path output = tempDirectory.resolve(filename);
+        try (AudioInputStream stream = new AudioInputStream(
+            new ByteArrayInputStream(pcm),
+            format,
+            (long) sampleRate * seconds
+        )) {
+            AudioSystem.write(stream, AudioFileFormat.Type.WAVE, output.toFile());
+        }
+        return output;
     }
 
     private void assertNoGeneratedChunkDirectory() throws IOException {
