@@ -14,8 +14,14 @@ public record SummaryProviderProperties(
     Duration timeout,
     Integer maxRetries,
     String structuredOutputMode,
-    Integer maxUserPromptChars
+    Integer maxUserPromptChars,
+    Integer summaryMaxTokens,
+    Boolean summaryDisableThinking
 ) {
+    public static final int DEFAULT_SUMMARY_MAX_TOKENS = 4096;
+    private static final int MIN_SUMMARY_MAX_TOKENS = 256;
+    private static final int MAX_SUMMARY_MAX_TOKENS = 8192;
+
     public SummaryProviderProperties(
         String provider,
         String apiKey,
@@ -25,7 +31,45 @@ public record SummaryProviderProperties(
         Integer maxRetries,
         String structuredOutputMode
     ) {
-        this(provider, apiKey, model, baseUrl, timeout, maxRetries, structuredOutputMode, null);
+        this(provider, apiKey, model, baseUrl, timeout, maxRetries, structuredOutputMode, null, null, null);
+    }
+
+    public SummaryProviderProperties(
+        String provider,
+        String apiKey,
+        String model,
+        String baseUrl,
+        Duration timeout,
+        Integer maxRetries,
+        String structuredOutputMode,
+        Integer maxUserPromptChars
+    ) {
+        this(provider, apiKey, model, baseUrl, timeout, maxRetries, structuredOutputMode, maxUserPromptChars, null, null);
+    }
+
+    public SummaryProviderProperties(
+        String provider,
+        String apiKey,
+        String model,
+        String baseUrl,
+        Duration timeout,
+        Integer maxRetries,
+        String structuredOutputMode,
+        Integer maxUserPromptChars,
+        Integer summaryMaxTokens
+    ) {
+        this(
+            provider,
+            apiKey,
+            model,
+            baseUrl,
+            timeout,
+            maxRetries,
+            structuredOutputMode,
+            maxUserPromptChars,
+            summaryMaxTokens,
+            null
+        );
     }
 
     @ConstructorBinding
@@ -39,6 +83,8 @@ public record SummaryProviderProperties(
         structuredOutputMode = defaultIfBlank(structuredOutputMode, "json_schema")
             .toLowerCase(java.util.Locale.ROOT);
         maxUserPromptChars = maxUserPromptChars == null ? 50_000 : maxUserPromptChars;
+        summaryMaxTokens = summaryMaxTokens == null ? DEFAULT_SUMMARY_MAX_TOKENS : summaryMaxTokens;
+        summaryDisableThinking = Boolean.TRUE.equals(summaryDisableThinking);
         if (timeout.isZero() || timeout.isNegative()) {
             throw new IllegalArgumentException("LLM timeout must be positive");
         }
@@ -47,6 +93,11 @@ public record SummaryProviderProperties(
         }
         if (maxUserPromptChars <= 0) {
             throw new IllegalArgumentException("LLM maxUserPromptChars must be positive");
+        }
+        if (summaryMaxTokens < MIN_SUMMARY_MAX_TOKENS || summaryMaxTokens > MAX_SUMMARY_MAX_TOKENS) {
+            throw new IllegalArgumentException(
+                "LLM summaryMaxTokens must be between " + MIN_SUMMARY_MAX_TOKENS + " and " + MAX_SUMMARY_MAX_TOKENS
+            );
         }
         if (!structuredOutputMode.equals("json_schema")
             && !structuredOutputMode.equals("json_object")

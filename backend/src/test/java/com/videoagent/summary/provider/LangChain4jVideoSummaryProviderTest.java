@@ -16,6 +16,10 @@ import com.videoagent.telemetry.AiUsageMetrics;
 
 import dev.langchain4j.exception.HttpException;
 import dev.langchain4j.exception.InvalidRequestException;
+import dev.langchain4j.model.output.FinishReason;
+import dev.langchain4j.model.output.TokenUsage;
+import dev.langchain4j.service.Result;
+import dev.langchain4j.service.output.OutputParsingException;
 
 import org.junit.jupiter.api.Test;
 
@@ -33,11 +37,11 @@ class LangChain4jVideoSummaryProviderTest {
     @Test
     void shouldReturnEvidenceIdDraftAndIncludeAuthoritativeTimesInPrompt() {
         when(aiService.summarize(contains("[E0] [0-2000ms] transcript"))).thenReturn(
-            new VideoSummaryDraft(
+            aiResult(new VideoSummaryDraft(
                 "overview",
                 List.of(new VideoSummaryDraft.Chapter("chapter", "summary", "E0", "E0")),
                 List.of(new VideoSummaryDraft.KeyPoint("point", "E0", "E0"))
-            )
+            ))
         );
 
         VideoSummaryDraft result = provider.summarize(request());
@@ -56,6 +60,18 @@ class LangChain4jVideoSummaryProviderTest {
             .satisfies(exception -> assertThat(((VideoAgentException) exception).errorCode().name())
                 .isEqualTo(ErrorCode.INTERNAL_ANALYSIS_ERROR.name()))
             .hasMessageNotContaining("secret-token");
+    }
+
+    @Test
+    void shouldMapOutputParsingExceptionAsSummaryInvalid() {
+        when(aiService.summarize(contains("<transcript>")))
+            .thenThrow(new OutputParsingException("truncated raw json: secret", new RuntimeException("eof")));
+
+        assertThatThrownBy(() -> provider.summarize(request()))
+            .isInstanceOfSatisfying(VideoAgentException.class, exception -> {
+                assertThat(exception.errorCode()).isEqualTo(ErrorCode.LLM_SUMMARY_INVALID);
+                assertThat(exception.getMessage()).doesNotContain("secret", "truncated raw json");
+            });
     }
 
     @Test
@@ -106,7 +122,7 @@ class LangChain4jVideoSummaryProviderTest {
         VideoSummaryRequest below = requestWithPromptChars(49_999);
         VideoSummaryRequest atLimit = requestWithPromptChars(50_000);
         VideoSummaryRequest above = requestWithPromptChars(50_001);
-        when(aiService.summarize(anyString())).thenReturn(draft());
+        when(aiService.summarize(anyString())).thenReturn(aiResult(draft()));
 
         provider.summarize(below);
         provider.summarize(atLimit);
@@ -125,7 +141,7 @@ class LangChain4jVideoSummaryProviderTest {
     void shouldRecordSummaryLogicalCallAndPromptScaleWithoutClaimingProviderAttempts() {
         SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
         LangChain4jVideoSummaryProvider telemetryProvider = telemetryProvider(new AiUsageMetrics(meterRegistry));
-        when(aiService.summarize(anyString())).thenReturn(draft());
+        when(aiService.summarize(anyString())).thenReturn(aiResult(draft()));
 
         VideoSummaryRequest request = request();
         telemetryProvider.summarize(request);
@@ -144,7 +160,7 @@ class LangChain4jVideoSummaryProviderTest {
     void shouldKeepSummaryResultWhenMetricsRegistryFails() {
         MeterRegistry failingRegistry = mock(MeterRegistry.class);
         LangChain4jVideoSummaryProvider telemetryProvider = telemetryProvider(new AiUsageMetrics(failingRegistry));
-        when(aiService.summarize(anyString())).thenReturn(draft());
+        when(aiService.summarize(anyString())).thenReturn(aiResult(draft()));
 
         assertThat(telemetryProvider.summarize(request())).isEqualTo(draft());
     }
@@ -212,5 +228,13 @@ class LangChain4jVideoSummaryProviderTest {
             List.of(new VideoSummaryDraft.Chapter("chapter", "summary", "E0", "E0")),
             List.of(new VideoSummaryDraft.KeyPoint("point", "E0", "E0"))
         );
+    }
+
+    private Result<VideoSummaryDraft> aiResult(VideoSummaryDraft content) {
+        return Result.<VideoSummaryDraft>builder()
+            .content(content)
+            .tokenUsage(new TokenUsage(120, 45))
+            .finishReason(FinishReason.STOP)
+            .build();
     }
 }

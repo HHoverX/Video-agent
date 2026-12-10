@@ -58,12 +58,22 @@ class SummaryProviderConfigurationTest {
 
     @Test
     void shouldDefaultAndValidateMaxUserPromptChars() {
-        assertThat(new SummaryProviderProperties(null, null, null, null, null, null, null)
-            .maxUserPromptChars()).isEqualTo(50_000);
+        SummaryProviderProperties defaults = new SummaryProviderProperties(null, null, null, null, null, null, null);
+        assertThat(defaults.maxUserPromptChars()).isEqualTo(50_000);
+        assertThat(defaults.summaryMaxTokens()).isEqualTo(4_096);
+        assertThat(defaults.summaryDisableThinking()).isFalse();
         assertThatThrownBy(() -> new SummaryProviderProperties(
             "mock", "", "", "", Duration.ofSeconds(5), 0, null, 0
         )).isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("maxUserPromptChars");
+        assertThatThrownBy(() -> new SummaryProviderProperties(
+            "mock", "", "", "", Duration.ofSeconds(5), 0, null, 50_000, 128
+        )).isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("summaryMaxTokens");
+        assertThatThrownBy(() -> new SummaryProviderProperties(
+            "mock", "", "", "", Duration.ofSeconds(5), 0, null, 50_000, 16_384
+        )).isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("summaryMaxTokens");
     }
 
     @Test

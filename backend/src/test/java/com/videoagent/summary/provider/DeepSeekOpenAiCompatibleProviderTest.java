@@ -84,6 +84,8 @@ class DeepSeekOpenAiCompatibleProviderTest {
         JsonNode request = objectMapper.readTree(requestBody.get());
         assertThat(request.path("model").asText()).isEqualTo("deepseek-v4-flash");
         assertThat(request.path("response_format").path("type").asText()).isEqualTo("json_object");
+        assertThat(request.path("max_tokens").asInt()).isEqualTo(4096);
+        assertThat(request.has("thinking")).isFalse();
         assertThat(request.path("messages").toString())
             .contains(
                 "Simplified Chinese",
@@ -93,10 +95,68 @@ class DeepSeekOpenAiCompatibleProviderTest {
                 "key point content",
                 "startEvidenceId",
                 "endEvidenceId",
-                "Keep the JSON field names unchanged"
+                "Keep the JSON field names unchanged",
+                "never exceed 8 chapters",
+                "never exceed 8 key points"
             );
         assertThat(request.path("messages").toString()).contains("JSON", "真实语音字幕");
         assertThat(authorization.get()).isEqualTo("Bearer unit-test-placeholder");
+    }
+
+    @Test
+    void shouldSendThinkingDisabledParameterWhenConfiguredForDeepSeek() throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        String structuredResult = """
+            {"overview":"真实字幕摘要","chapters":[{"title":"开场","summary":"内容","startEvidenceId":"E0","endEvidenceId":"E0"}],"keyPoints":[{"content":"重点","startEvidenceId":"E0","endEvidenceId":"E0"}]}
+            """.strip();
+        String encodedStructuredResult = objectMapper.writeValueAsString(structuredResult);
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/chat/completions", exchange -> {
+            requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            respond(exchange, """
+                {
+                  "id":"local-response-no-thinking",
+                  "object":"chat.completion",
+                  "created":1,
+                  "model":"deepseek-flash",
+                  "choices":[{
+                    "index":0,
+                    "message":{
+                      "role":"assistant",
+                      "content":%s
+                    },
+                    "finish_reason":"stop"
+                  }],
+                  "usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}
+                }
+                """.formatted(encodedStructuredResult));
+        });
+        server.start();
+
+        VideoSummaryProvider provider = new SummaryProviderConfiguration().videoSummaryProvider(
+            new SummaryProviderProperties(
+                "openai",
+                "unit-test-placeholder",
+                "deepseek-flash",
+                "http://127.0.0.1:" + server.getAddress().getPort(),
+                Duration.ofSeconds(3),
+                0,
+                "json_object",
+                50_000,
+                4096,
+                true
+            )
+        );
+
+        provider.summarize(new VideoSummaryRequest(
+            7L,
+            11L,
+            List.of(new TranscriptSegment(0, 2_000, "真实语音字幕"))
+        ));
+
+        JsonNode request = objectMapper.readTree(requestBody.get());
+        assertThat(request.path("thinking").path("type").asText()).isEqualTo("disabled");
+        assertThat(request.path("max_tokens").asInt()).isEqualTo(4096);
     }
 
     private void respond(HttpExchange exchange, String body) throws IOException {

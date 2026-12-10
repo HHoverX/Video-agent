@@ -8,6 +8,10 @@ import com.videoagent.telemetry.AnalysisTelemetryContext;
 import dev.langchain4j.exception.HttpException;
 import dev.langchain4j.exception.NonRetriableException;
 import dev.langchain4j.exception.RetriableException;
+import dev.langchain4j.model.output.FinishReason;
+import dev.langchain4j.model.output.TokenUsage;
+import dev.langchain4j.service.Result;
+import dev.langchain4j.service.output.OutputParsingException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,8 +71,21 @@ public class LangChain4jVideoSummaryProvider implements VideoSummaryProvider {
         long startedAtNanos = System.nanoTime();
         String outcome = "failure";
         String errorCategory = ErrorCode.INTERNAL_ANALYSIS_ERROR.name();
+        Integer inputTokens = null;
+        Integer outputTokens = null;
+        Integer totalTokens = null;
+        String finishReason = null;
         try {
-            VideoSummaryDraft result = aiService.summarize(userPrompt);
+            Result<VideoSummaryDraft> aiResult = aiService.summarize(userPrompt);
+            TokenUsage tokenUsage = aiResult == null ? null : aiResult.tokenUsage();
+            if (tokenUsage != null) {
+                inputTokens = tokenUsage.inputTokenCount();
+                outputTokens = tokenUsage.outputTokenCount();
+                totalTokens = tokenUsage.totalTokenCount();
+            }
+            FinishReason rawFinishReason = aiResult == null ? null : aiResult.finishReason();
+            finishReason = rawFinishReason == null ? null : rawFinishReason.name();
+            VideoSummaryDraft result = aiResult == null ? null : aiResult.content();
             outcome = "success";
             errorCategory = "none";
             return result;
@@ -114,9 +131,25 @@ public class LangChain4jVideoSummaryProvider implements VideoSummaryProvider {
             );
             errorCategory = failure.errorCode().name();
             throw failure;
+        } catch (OutputParsingException exception) {
+            log.warn("[taskId={}][videoId={}][stage=summary] LLM structured output parsing failed exceptionClass={} causeClass={}",
+                request.telemetryContext().taskId(), request.telemetryContext().videoId(),
+                exception.getClass().getSimpleName(),
+                exception.getCause() == null ? "none" : exception.getCause().getClass().getSimpleName());
+            VideoAgentException failure = new VideoAgentException(
+                ErrorCode.LLM_SUMMARY_INVALID,
+                "LLM 结构化总结返回格式无效或被截断",
+                exception
+            );
+            errorCategory = failure.errorCode().name();
+            throw failure;
         } catch (RuntimeException exception) {
             // Unknown runtime exception (programming error, NPE, ...) is a
             // non-retryable internal error; the processor maps it to FAILED.
+            log.warn("[taskId={}][videoId={}][stage=summary] LLM summary unexpected runtime failure exceptionClass={} causeClass={}",
+                request.telemetryContext().taskId(), request.telemetryContext().videoId(),
+                exception.getClass().getSimpleName(),
+                exception.getCause() == null ? "none" : exception.getCause().getClass().getSimpleName());
             VideoAgentException failure = new VideoAgentException(
                 ErrorCode.INTERNAL_ANALYSIS_ERROR,
                 "LLM 结构化总结调用发生内部错误",
@@ -128,7 +161,8 @@ public class LangChain4jVideoSummaryProvider implements VideoSummaryProvider {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos);
             usageMetrics.recordLogicalCall("summary", providerName, modelName, "summary", outcome, errorCategory,
                 durationMs);
-            logLogicalCall(request.telemetryContext(), request, promptChars, durationMs, outcome, errorCategory);
+            logLogicalCall(request.telemetryContext(), request, promptChars, durationMs, outcome, errorCategory,
+                inputTokens, outputTokens, totalTokens, finishReason);
         }
     }
 
@@ -183,10 +217,15 @@ public class LangChain4jVideoSummaryProvider implements VideoSummaryProvider {
         int promptChars,
         long durationMs,
         String outcome,
-        String errorCategory
+        String errorCategory,
+        Integer inputTokens,
+        Integer outputTokens,
+        Integer totalTokens,
+        String finishReason
     ) {
-        log.info("event=ai.logical_call scope=analysis stage=summary provider={} model={} taskId={} videoId={} generation={} retryCount={} promptChars={} evidenceCount={} configuredMaxRetries={} durationMs={} outcome={} errorCategory={}",
+        log.info("event=ai.logical_call scope=analysis stage=summary provider={} model={} taskId={} videoId={} generation={} retryCount={} promptChars={} evidenceCount={} configuredMaxRetries={} inputTokens={} outputTokens={} totalTokens={} finishReason={} durationMs={} outcome={} errorCategory={}",
             providerName, modelName, context.taskId(), context.videoId(), context.generation(), context.retryCount(),
-            promptChars, request.transcriptSegments().size(), configuredMaxRetries, durationMs, outcome, errorCategory);
+            promptChars, request.transcriptSegments().size(), configuredMaxRetries,
+            inputTokens, outputTokens, totalTokens, finishReason, durationMs, outcome, errorCategory);
     }
 }

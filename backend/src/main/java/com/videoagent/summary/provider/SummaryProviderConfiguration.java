@@ -11,6 +11,8 @@ import org.springframework.context.annotation.Configuration;
 
 import com.videoagent.telemetry.AiUsageMetrics;
 
+import java.util.Map;
+
 @Configuration(proxyBeanMethods = false)
 public class SummaryProviderConfiguration {
 
@@ -43,7 +45,8 @@ public class SummaryProviderConfiguration {
             .apiKey(properties.apiKey())
             .modelName(properties.model())
             .timeout(properties.timeout())
-            .maxRetries(properties.maxRetries());
+            .maxRetries(properties.maxRetries())
+            .maxTokens(properties.summaryMaxTokens());
         switch (properties.structuredOutputMode()) {
             case "json_schema" -> builder
                 .supportedCapabilities(RESPONSE_FORMAT_JSON_SCHEMA)
@@ -56,6 +59,9 @@ public class SummaryProviderConfiguration {
         }
         if (!properties.baseUrl().isBlank()) {
             builder.baseUrl(properties.baseUrl());
+        }
+        if (Boolean.TRUE.equals(properties.summaryDisableThinking())) {
+            builder.customParameters(Map.of("thinking", Map.of("type", "disabled")));
         }
         ChatModel chatModel = builder.build();
         LangChain4jSummaryAiService aiService = AiServices.create(
